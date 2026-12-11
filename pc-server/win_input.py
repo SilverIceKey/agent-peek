@@ -1,0 +1,214 @@
+import ctypes
+import time
+from typing import Optional, Tuple
+
+import win32api
+import win32clipboard
+import win32con
+import win32gui
+import win32process
+
+from win_capture import WindowManager
+
+user32 = ctypes.windll.user32
+
+VK_MAP = {
+    "enter": (win32con.VK_RETURN, []),
+    "escape": (win32con.VK_ESCAPE, []),
+    "esc": (win32con.VK_ESCAPE, []),
+    "tab": (win32con.VK_TAB, []),
+    "backspace": (win32con.VK_BACK, []),
+    "up": (win32con.VK_UP, []),
+    "down": (win32con.VK_DOWN, []),
+    "left": (win32con.VK_LEFT, []),
+    "right": (win32con.VK_RIGHT, []),
+    "page_up": (win32con.VK_PRIOR, []),
+    "page_down": (win32con.VK_NEXT, []),
+    "space": (win32con.VK_SPACE, []),
+    "ctrl_c": (ord("C"), [win32con.VK_CONTROL]),
+    "ctrl_v": (ord("V"), [win32con.VK_CONTROL]),
+    "ctrl_a": (ord("A"), [win32con.VK_CONTROL]),
+    "ctrl_z": (ord("Z"), [win32con.VK_CONTROL]),
+    "ctrl_enter": (win32con.VK_RETURN, [win32con.VK_CONTROL]),
+    "shift_enter": (win32con.VK_RETURN, [win32con.VK_SHIFT]),
+    "zoom_in": (0xBB, [win32con.VK_CONTROL]),      # Ctrl + '=' (Zoom In in VS Code/Cursor/Antigravity/Chrome)
+    "zoom_out": (0xBD, [win32con.VK_CONTROL]),     # Ctrl + '-' (Zoom Out)
+    "zoom_reset": (ord("0"), [win32con.VK_CONTROL]),
+}
+
+
+def activate_window(hwnd: int) -> bool:
+    """Reliably brings target window to foreground on Windows 10/11."""
+    if not win32gui.IsWindow(hwnd):
+        return False
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+
+    fg_hwnd = win32gui.GetForegroundWindow()
+    if fg_hwnd == hwnd:
+        return True
+
+    try:
+        # Pressing/releasing an Alt key unlocks SetForegroundWindow in Windows
+        win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_EXTENDEDKEY, 0)
+        win32api.keybd_event(
+            win32con.VK_MENU,
+            0,
+            win32con.KEYEVENTF_EXTENDEDKEY | win32con.KEYEVENTF_KEYUP,
+            0,
+        )
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        try:
+            fg_tid, _ = win32process.GetWindowThreadProcessId(fg_hwnd) if fg_hwnd else (0, 0)
+            target_tid, _ = win32process.GetWindowThreadProcessId(hwnd)
+            cur_tid = win32api.GetCurrentThreadId()
+            if fg_tid and fg_tid != cur_tid:
+                user32.AttachThreadInput(fg_tid, cur_tid, True)
+            if target_tid and target_tid != cur_tid:
+                user32.AttachThreadInput(target_tid, cur_tid, True)
+            win32gui.BringWindowToTop(hwnd)
+            win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+            win32gui.SetForegroundWindow(hwnd)
+            if fg_tid and fg_tid != cur_tid:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+            if target_tid and target_tid != cur_tid:
+                user32.AttachThreadInput(target_tid, cur_tid, False)
+        except Exception:
+            return False
+
+    time.sleep(0.03)
+    return True
+
+
+def _map_normalized_to_screen(
+    hwnd: int,
+    nx: float,
+    ny: float,
+    crop: Optional[Tuple[float, float, float, float]] = None,
+) -> Tuple[int, int]:
+    l, t, r, b = WindowManager.get_window_rect(hwnd)
+    w, h = r - l, b - t
+    if crop is not None:
+        cx, cy, cw, ch = crop
+        full_nx = cx + max(0.0, min(1.0, nx)) * cw
+        full_ny = cy + max(0.0, min(1.0, ny)) * ch
+    else:
+        full_nx = max(0.0, min(1.0, nx))
+        full_ny = max(0.0, min(1.0, ny))
+    sx = int(l + full_nx * w)
+    sy = int(t + full_ny * h)
+    return sx, sy
+
+
+def send_click(
+    hwnd: int,
+    nx: float,
+    ny: float,
+    button: str = "left",
+    crop: Optional[Tuple[float, float, float, float]] = None,
+) -> bool:
+    if not activate_window(hwnd):
+        return False
+    sx, sy = _map_normalized_to_screen(hwnd, nx, ny, crop)
+    win32api.SetCursorPos((sx, sy))
+    time.sleep(0.015)
+
+    if button == "right":
+        win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, sx, sy, 0, 0)
+        win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, sx, sy, 0, 0)
+    elif button == "double":
+        for _ in range(2):
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, sx, sy, 0, 0)
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, sx, sy, 0, 0)
+            time.sleep(0.04)
+    else:
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, sx, sy, 0, 0)
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, sx, sy, 0, 0)
+    return True
+
+
+def send_scroll(
+    hwnd: int,
+    nx: float,
+    ny: float,
+    delta: int,
+    crop: Optional[Tuple[float, float, float, float]] = None,
+) -> bool:
+    """delta > 0 scrolls up, delta < 0 scrolls down (in wheel notches, scaled by 120)."""
+    if not activate_window(hwnd):
+        return False
+    sx, sy = _map_normalized_to_screen(hwnd, nx, ny, crop)
+    win32api.SetCursorPos((sx, sy))
+    wheel_amount = int(delta * 120)
+    win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, sx, sy, wheel_amount, 0)
+    return True
+
+
+def _press_vk(vk: int, modifiers: list) -> None:
+    for mod in modifiers:
+        win32api.keybd_event(mod, 0, 0, 0)
+    win32api.keybd_event(vk, 0, 0, 0)
+    time.sleep(0.015)
+    win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
+    for mod in reversed(modifiers):
+        win32api.keybd_event(mod, 0, win32con.KEYEVENTF_KEYUP, 0)
+
+
+def send_key(hwnd: int, key_name: str) -> bool:
+    spec = VK_MAP.get(key_name.lower())
+    if not spec:
+        return False
+    if not activate_window(hwnd):
+        return False
+    vk, mods = spec
+    _press_vk(vk, mods)
+    return True
+
+
+def send_text(hwnd: int, text: str, press_enter: bool = True) -> bool:
+    """
+    Pastes arbitrary Unicode text (including Chinese & emojis) via Windows clipboard + Ctrl+V,
+    then optionally presses Enter. Preserves previous text clipboard best-effort.
+    """
+    if not text:
+        return False
+    if not activate_window(hwnd):
+        return False
+
+    old_clip: Optional[str] = None
+    try:
+        win32clipboard.OpenClipboard()
+        if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+            old_clip = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
+    finally:
+        try:
+            win32clipboard.CloseClipboard()
+        except Exception:
+            pass
+
+    time.sleep(0.025)
+    _press_vk(ord("V"), [win32con.VK_CONTROL])
+
+    if press_enter:
+        time.sleep(0.07)
+        _press_vk(win32con.VK_RETURN, [])
+
+    # Restore previous clipboard after paste completes
+    if old_clip is not None:
+        time.sleep(0.12)
+        try:
+            win32clipboard.OpenClipboard()
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, old_clip)
+        except Exception:
+            pass
+        finally:
+            try:
+                win32clipboard.CloseClipboard()
+            except Exception:
+                pass
+
+    return True
