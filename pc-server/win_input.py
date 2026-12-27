@@ -12,6 +12,61 @@ from win_capture import WindowManager, get_monitor_rect
 
 user32 = ctypes.windll.user32
 
+# Win32 SendInput structures for direct Unicode typing without touching clipboard
+INPUT_KEYBOARD = 1
+KEYEVENTF_UNICODE = 0x0004
+KEYEVENTF_KEYUP = 0x0002
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
+
+
+def _send_unicode_text(text: str) -> None:
+    """Types arbitrary Unicode text (Chinese, English, symbols, emojis) directly via SendInput."""
+    utf16 = text.encode("utf-16-le")
+    code_units = [int.from_bytes(utf16[i : i + 2], "little") for i in range(0, len(utf16), 2)]
+    events = []
+    for unit in code_units:
+        if unit == 0x000A:  # '\n' -> Enter key
+            down = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=win32con.VK_RETURN, wScan=0, dwFlags=0)))
+            up = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=win32con.VK_RETURN, wScan=0, dwFlags=KEYEVENTF_KEYUP)))
+            events.extend([down, up])
+            continue
+        if unit == 0x000D:
+            continue
+        down = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE)))
+        up = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)))
+        events.extend([down, up])
+    if events:
+        arr = (_INPUT * len(events))(*events)
+        user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+
 VK_MAP = {
     "enter": (win32con.VK_RETURN, []),
     "escape": (win32con.VK_ESCAPE, []),
@@ -157,6 +212,26 @@ def click_at_current_cursor(button: str = "left") -> bool:
     return True
 
 
+def mouse_button_down(button: str = "left") -> bool:
+    cx, cy = win32api.GetCursorPos()
+    flag = win32con.MOUSEEVENTF_RIGHTDOWN if button == "right" else win32con.MOUSEEVENTF_LEFTDOWN
+    win32api.mouse_event(flag, cx, cy, 0, 0)
+    return True
+
+
+def mouse_button_up(button: str = "left") -> bool:
+    cx, cy = win32api.GetCursorPos()
+    flag = win32con.MOUSEEVENTF_RIGHTUP if button == "right" else win32con.MOUSEEVENTF_LEFTUP
+    win32api.mouse_event(flag, cx, cy, 0, 0)
+    return True
+
+
+def scroll_at_current_cursor(delta: int) -> bool:
+    cx, cy = win32api.GetCursorPos()
+    win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, cx, cy, int(delta * 120), 0)
+    return True
+
+
 def send_scroll(
     hwnd: Optional[int],
     nx: float,
@@ -233,29 +308,18 @@ def set_clipboard_text(text: str) -> bool:
     return False
 
 
-def send_text(hwnd: Optional[int], text: str, press_enter: bool = True) -> bool:
+def send_text(hwnd: Optional[int], text: str, press_enter: bool = False) -> bool:
     """
-    Pastes arbitrary Unicode text (including Chinese & emojis) via Windows clipboard + Ctrl+V,
-    then optionally presses Enter. Preserves previous text clipboard best-effort.
+    Types arbitrary Unicode text (Chinese, English, symbols) directly into the focused PC screen
+    via Win32 SendInput(KEYEVENTF_UNICODE) without disturbing the Windows clipboard.
     """
     if not text:
         return False
     if hwnd is not None and not activate_window(hwnd):
         return False
 
-    old_clip = get_clipboard_text()
-    if not set_clipboard_text(text):
-        return False
-
-    time.sleep(0.025)
-    _press_vk(ord("V"), [win32con.VK_CONTROL])
-
+    _send_unicode_text(text)
     if press_enter:
-        time.sleep(0.07)
+        time.sleep(0.03)
         _press_vk(win32con.VK_RETURN, [])
-
-    if old_clip:
-        time.sleep(0.12)
-        set_clipboard_text(old_clip)
-
     return True

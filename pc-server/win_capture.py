@@ -7,11 +7,12 @@ from typing import Dict, List, Optional, Tuple
 
 import mss
 import psutil
+import win32api
 import win32con
 import win32gui
 import win32process
 import win32ui
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 # Make process Per-Monitor DPI Aware V2 so window rects and PrintWindow match physical pixels.
 try:
@@ -133,14 +134,44 @@ def get_monitor_rect(monitor_id: int) -> Tuple[int, int, int, int]:
         return 0, 0, w, h
 
 
-def capture_monitor_image(monitor_id: int = 1) -> Optional[Image.Image]:
+def draw_cursor_overlay(img: Image.Image, origin_x: int, origin_y: int) -> Tuple[int, int]:
+    """Draws a crisp mouse cursor arrow onto img if cursor lies inside [origin_x..+w, origin_y..+h]."""
+    try:
+        cx, cy = win32api.GetCursorPos()
+    except Exception:
+        return -1, -1
+    rx = cx - origin_x
+    ry = cy - origin_y
+    w, h = img.size
+    if 0 <= rx < w and 0 <= ry < h:
+        draw = ImageDraw.Draw(img)
+        # Classic pointer arrow polygon scaled slightly for readability on mobile
+        s = 1.25
+        pts = [
+            (rx, ry),
+            (rx, ry + int(18 * s)),
+            (rx + int(4.5 * s), ry + int(14 * s)),
+            (rx + int(8 * s), ry + int(20 * s)),
+            (rx + int(10.5 * s), ry + int(18.5 * s)),
+            (rx + int(7 * s), ry + int(12.5 * s)),
+            (rx + int(13 * s), ry + int(12.5 * s)),
+        ]
+        draw.polygon(pts, fill=(255, 255, 255), outline=(15, 23, 42))
+    return cx, cy
+
+
+def capture_monitor_image(monitor_id: int = 1, include_cursor: bool = True) -> Optional[Image.Image]:
     """Captures the entire monitor desktop via mss (fast, includes taskbar & all windows)."""
     try:
         with mss.mss() as sct:
             raw = sct.monitors
             idx = monitor_id if 0 <= monitor_id < len(raw) else (1 if len(raw) > 1 else 0)
-            shot = sct.grab(raw[idx])
-            return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            m = raw[idx]
+            shot = sct.grab(m)
+            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            if include_cursor:
+                draw_cursor_overlay(img, int(m["left"]), int(m["top"]))
+            return img
     except Exception:
         return None
 
@@ -367,7 +398,7 @@ def _is_mostly_black(img: Image.Image) -> bool:
     return all(hi <= 2 for _, hi in extrema)
 
 
-def capture_window_image(hwnd: int) -> Optional[Image.Image]:
+def capture_window_image(hwnd: int, include_cursor: bool = True) -> Optional[Image.Image]:
     """
     Captures only the target window using PrintWindow(PW_RENDERFULLCONTENT).
     Falls back to mss screen-region crop if PrintWindow returns a black frame.
@@ -457,6 +488,9 @@ def capture_window_image(hwnd: int) -> Optional[Image.Image]:
                     img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         except Exception:
             pass
+
+    if img is not None and include_cursor:
+        draw_cursor_overlay(img, ext_l, ext_t)
 
     return img
 

@@ -32,7 +32,10 @@ from win_capture import (
 from win_input import (
     click_at_current_cursor,
     get_clipboard_text,
+    mouse_button_down,
+    mouse_button_up,
     move_cursor_relative,
+    scroll_at_current_cursor,
     send_click,
     send_key,
     send_scroll,
@@ -278,6 +281,21 @@ async def ws_stream(websocket: WebSocket, target: str):
                     await asyncio.to_thread(click_at_current_cursor, btn)
                     state["force_frame"] = True
 
+                elif mtype == "mouse_down":
+                    btn = str(msg.get("button", "left"))
+                    await asyncio.to_thread(mouse_button_down, btn)
+                    state["force_frame"] = True
+
+                elif mtype == "mouse_up":
+                    btn = str(msg.get("button", "left"))
+                    await asyncio.to_thread(mouse_button_up, btn)
+                    state["force_frame"] = True
+
+                elif mtype == "scroll_here":
+                    delta = int(msg.get("delta", -2))
+                    await asyncio.to_thread(scroll_at_current_cursor, delta)
+                    state["force_frame"] = True
+
                 elif mtype == "scroll":
                     nx = float(msg.get("nx", 0.5))
                     ny = float(msg.get("ny", 0.5))
@@ -289,7 +307,7 @@ async def ws_stream(websocket: WebSocket, target: str):
 
                 elif mtype == "text":
                     text = str(msg.get("text", ""))
-                    enter = bool(msg.get("enter", True))
+                    enter = bool(msg.get("enter", False))
                     await asyncio.to_thread(send_text, hwnd, text, enter)
                     state["force_frame"] = True
 
@@ -346,7 +364,10 @@ async def ws_stream(websocket: WebSocket, target: str):
             state["closed"] = True
 
     async def send_loop():
+        import win32api
+
         prev_thumb = None
+        last_cursor = (-1, -1)
         last_sent = 0.0
         last_clip_check = 0.0
         last_meta = (0, 0, False)
@@ -354,9 +375,9 @@ async def ws_stream(websocket: WebSocket, target: str):
             while not state["closed"]:
                 t0 = time.monotonic()
                 if monitor_id is not None:
-                    img = await asyncio.to_thread(capture_monitor_image, monitor_id)
+                    img = await asyncio.to_thread(capture_monitor_image, monitor_id, True)
                 else:
-                    img = await asyncio.to_thread(capture_window_image, hwnd)
+                    img = await asyncio.to_thread(capture_window_image, hwnd, True)
 
                 if img is None:
                     await websocket.send_text(
@@ -378,10 +399,17 @@ async def ws_stream(websocket: WebSocket, target: str):
                             json.dumps({"type": "clipboard_data", "text": clip_now})
                         )
 
+                try:
+                    cur_pos = win32api.GetCursorPos()
+                except Exception:
+                    cur_pos = (-1, -1)
+                cursor_moved = cur_pos != last_cursor
+
                 similar, curr_thumb = await asyncio.to_thread(frames_similar, prev_thumb, img)
-                should_send = state["force_frame"] or (not similar) or (now - last_sent >= 1.5)
+                should_send = state["force_frame"] or cursor_moved or (not similar) or (now - last_sent >= 1.5)
 
                 if should_send:
+                    last_cursor = cur_pos
                     data, fw, fh = await asyncio.to_thread(
                         encode_frame,
                         img,

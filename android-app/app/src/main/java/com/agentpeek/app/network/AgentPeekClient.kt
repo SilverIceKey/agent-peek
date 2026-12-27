@@ -318,6 +318,30 @@ class WindowStreamSession(
         webSocket?.send(payload.toString())
     }
 
+    fun sendMouseDown(button: String = "left") {
+        val payload = buildJsonObject {
+            put("type", JsonPrimitive("mouse_down"))
+            put("button", JsonPrimitive(button))
+        }
+        webSocket?.send(payload.toString())
+    }
+
+    fun sendMouseUp(button: String = "left") {
+        val payload = buildJsonObject {
+            put("type", JsonPrimitive("mouse_up"))
+            put("button", JsonPrimitive(button))
+        }
+        webSocket?.send(payload.toString())
+    }
+
+    fun sendScrollHere(delta: Int) {
+        val payload = buildJsonObject {
+            put("type", JsonPrimitive("scroll_here"))
+            put("delta", JsonPrimitive(delta))
+        }
+        webSocket?.send(payload.toString())
+    }
+
     fun sendScroll(nx: Float, ny: Float, delta: Int) {
         val payload = buildJsonObject {
             put("type", JsonPrimitive("scroll"))

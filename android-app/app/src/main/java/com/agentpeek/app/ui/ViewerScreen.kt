@@ -33,10 +33,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
-import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.rounded.CropPortrait
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ScreenRotation
@@ -53,8 +55,6 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -68,8 +68,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -81,7 +84,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -102,18 +109,16 @@ import kotlin.math.roundToInt
 
 private data class QuickKeyItem(val label: String, val key: String, val accent: Boolean = false)
 
-private val QUICK_KEYS = listOf(
-    QuickKeyItem("A+", "zoom_in", accent = true),
-    QuickKeyItem("A-", "zoom_out", accent = true),
-    QuickKeyItem("Enter", "enter"),
+private val KEYBOARD_ACCESSORY_KEYS = listOf(
+    QuickKeyItem("Enter", "enter", accent = true),
     QuickKeyItem("Esc", "escape"),
     QuickKeyItem("Ctrl+C", "ctrl_c"),
     QuickKeyItem("Ctrl+V", "ctrl_v"),
+    QuickKeyItem("Tab", "tab"),
     QuickKeyItem("↑", "up"),
     QuickKeyItem("↓", "down"),
-    QuickKeyItem("PgUp", "page_up"),
-    QuickKeyItem("PgDn", "page_down"),
-    QuickKeyItem("Tab", "tab"),
+    QuickKeyItem("A+", "zoom_in"),
+    QuickKeyItem("A-", "zoom_out"),
     QuickKeyItem("退格", "backspace"),
 )
 
@@ -125,6 +130,8 @@ private val SYSTEM_SHORTCUTS = listOf(
     QuickKeyItem("任务管理器", "ctrl_shift_esc"),
     QuickKeyItem("关闭窗口", "alt_f4"),
 )
+
+private const val IME_SENTINEL = " "
 
 @Composable
 fun ViewerScreen(
@@ -143,6 +150,8 @@ fun ViewerScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val imeFocusRequester = remember { FocusRequester() }
     val streamState by session.state.collectAsState()
 
     val defaultPreset = remember(target.targetId) {
@@ -157,18 +166,20 @@ fun ViewerScreen(
     var activeCrop by remember(target.targetId) { mutableStateOf<List<Float>?>(defaultPreset.crop) }
     var quality by remember { mutableStateOf(StreamQuality.LOSSLESS) }
     var touchMode by remember { mutableStateOf(TouchMode.DIRECT) }
+    var isDraggingMouse by remember { mutableStateOf(false) }
     var isLandscape by remember { mutableStateOf(false) }
-    var showBottomDock by remember { mutableStateOf(!target.isFullDesktop) }
+
+    // Direct-to-screen keyboard mode (NO visible input box!)
+    var directKeyboardOpen by remember { mutableStateOf(false) }
+    var imeBuffer by remember {
+        mutableStateOf(TextFieldValue(IME_SENTINEL, selection = TextRange(IME_SENTINEL.length)))
+    }
 
     // UU Remote-style Floating Control Panel & Sub-dialogs
     var showControlPanel by remember { mutableStateOf(false) }
     var showAppLauncher by remember { mutableStateOf(false) }
     var showClipboardDialog by remember { mutableStateOf(false) }
     var showTargetSwitcher by remember { mutableStateOf(false) }
-
-    // Input bar state
-    var inputText by remember { mutableStateOf("") }
-    var autoEnter by remember { mutableStateOf(true) }
 
     // Viewport zoom/pan state
     var scale by remember { mutableFloatStateOf(1f) }
@@ -184,8 +195,23 @@ fun ViewerScreen(
     var toastMsg by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(toastMsg) {
         if (toastMsg != null) {
-            delay(2200)
+            delay(2000)
             toastMsg = null
+        }
+    }
+
+    // Open/close system keyboard cleanly when directKeyboardOpen toggles
+    LaunchedEffect(directKeyboardOpen) {
+        if (directKeyboardOpen) {
+            imeBuffer = TextFieldValue(IME_SENTINEL, selection = TextRange(IME_SENTINEL.length))
+            delay(60)
+            try {
+                imeFocusRequester.requestFocus()
+                keyboardController?.show()
+            } catch (_: Exception) {
+            }
+        } else {
+            keyboardController?.hide()
         }
     }
 
@@ -206,7 +232,7 @@ fun ViewerScreen(
     var tapIndicator by remember { mutableStateOf<Offset?>(null) }
     LaunchedEffect(tapIndicator) {
         if (tapIndicator != null) {
-            delay(260)
+            delay(240)
             tapIndicator = null
         }
     }
@@ -214,19 +240,23 @@ fun ViewerScreen(
     LaunchedEffect(isLandscape) {
         scale = 1f
         offset = Offset.Zero
-        if (isLandscape) showBottomDock = false
     }
 
     DisposableEffect(target.targetId) {
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         session.connect(activeCrop, quality)
         onDispose {
+            if (isDraggingMouse) {
+                session.sendMouseUp("left")
+                isDraggingMouse = false
+            }
             session.disconnect()
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
+            keyboardController?.hide()
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
@@ -286,7 +316,47 @@ fun ViewerScreen(
             .navigationBarsPadding()
             .imePadding(),
     ) {
-        // Immersive Full-Bleed Canvas with UU Floating Ball Overlay
+        // Hidden 1dp IME bridge: streams Chinese/English/Voice directly to the PC screen with NO visible input box!
+        BasicTextField(
+            value = imeBuffer,
+            onValueChange = { newVal ->
+                // If user is mid-composition (e.g. typing Pinyin), wait until IME commits the characters
+                if (newVal.composition != null) {
+                    imeBuffer = newVal
+                    return@BasicTextField
+                }
+
+                val txt = newVal.text
+                if (txt.isEmpty()) {
+                    // Sentinel space was deleted -> send Backspace directly to PC!
+                    session.sendKey("backspace")
+                    imeBuffer = TextFieldValue(IME_SENTINEL, selection = TextRange(IME_SENTINEL.length))
+                } else if (txt != IME_SENTINEL) {
+                    val committed = if (txt.startsWith(IME_SENTINEL)) {
+                        txt.removePrefix(IME_SENTINEL)
+                    } else {
+                        txt
+                    }
+                    if (committed.isNotEmpty()) {
+                        session.sendText(committed, enter = false)
+                    }
+                    imeBuffer = TextFieldValue(IME_SENTINEL, selection = TextRange(IME_SENTINEL.length))
+                } else {
+                    imeBuffer = TextFieldValue(IME_SENTINEL, selection = TextRange(IME_SENTINEL.length))
+                }
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(
+                onSend = { session.sendKey("enter") },
+                onDone = { session.sendKey("enter") },
+            ),
+            modifier = Modifier
+                .size(1.dp)
+                .alpha(0f)
+                .focusRequester(imeFocusRequester),
+        )
+
+        // Immersive Full-Bleed Canvas with UU Floating Ball + Mouse Controls Overlay
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -345,9 +415,9 @@ fun ViewerScreen(
                                 )
                             }
                         } else if (touchMode == TouchMode.TOUCHPAD) {
-                            // UU-style relative touchpad cursor movement
-                            val dx = (pan.x * 1.6f).roundToInt()
-                            val dy = (pan.y * 1.6f).roundToInt()
+                            // UU-style smooth relative touchpad cursor movement
+                            val dx = (pan.x * 1.7f).roundToInt()
+                            val dy = (pan.y * 1.7f).roundToInt()
                             if (dx != 0 || dy != 0) {
                                 session.sendMouseMove(dx, dy)
                             }
@@ -395,7 +465,7 @@ fun ViewerScreen(
                 }
             }
 
-            // Minimal translucent top-left pill (only shows status / zoom-lock / reconnect)
+            // Minimal translucent top-left status pill
             Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -430,23 +500,6 @@ fun ViewerScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.width(120.dp),
-                        )
-                    }
-                }
-
-                if (touchMode == TouchMode.TOUCHPAD) {
-                    Surface(
-                        color = AccentCyan.copy(alpha = 0.22f),
-                        shape = RoundedCornerShape(20.dp),
-                        border = BorderStroke(1.dp, AccentCyan),
-                        modifier = Modifier.clickable { touchMode = TouchMode.DIRECT },
-                    ) {
-                        Text(
-                            text = "触控板",
-                            color = AccentCyan,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                     }
                 }
@@ -502,6 +555,40 @@ fun ViewerScreen(
                 }
             }
 
+            // UU-Style Compact Mouse Button Bar (shown at bottom when in Touchpad Mouse Mode!)
+            if (touchMode == TouchMode.TOUCHPAD && !directKeyboardOpen) {
+                Surface(
+                    color = SurfaceDark.copy(alpha = 0.86f),
+                    shape = RoundedCornerShape(24.dp),
+                    border = BorderStroke(1.dp, BorderSubtle),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MouseActionChip("左键") { session.sendMouseClickHere("left") }
+                        MouseActionChip(
+                            label = if (isDraggingMouse) "松开拖拽" else "按住拖拽",
+                            active = isDraggingMouse,
+                        ) {
+                            isDraggingMouse = !isDraggingMouse
+                            if (isDraggingMouse) {
+                                session.sendMouseDown("left")
+                            } else {
+                                session.sendMouseUp("left")
+                            }
+                        }
+                        MouseActionChip("右键") { session.sendMouseClickHere("right") }
+                        MouseActionChip("滚轮↑") { session.sendScrollHere(3) }
+                        MouseActionChip("滚轮↓") { session.sendScrollHere(-3) }
+                    }
+                }
+            }
+
             // Toast notification pill
             val activeToast = toastMsg ?: streamState.errorMessage
             if (activeToast != null && bmp != null) {
@@ -511,7 +598,7 @@ fun ViewerScreen(
                     border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.5f)),
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = 14.dp),
+                        .padding(bottom = if (touchMode == TouchMode.TOUCHPAD) 62.dp else 14.dp),
                 ) {
                     Text(
                         text = activeToast,
@@ -534,129 +621,133 @@ fun ViewerScreen(
                 }
             }
 
-            // UU Remote-Style Draggable Floating Control Ball!
-            Surface(
-                color = SurfaceDark.copy(alpha = 0.86f),
-                shape = CircleShape,
-                border = BorderStroke(1.5.dp, AccentCyan.copy(alpha = 0.85f)),
-                shadowElevation = 8.dp,
+            // UU Remote-Style Draggable Floating Dock (Control Ball + Direct Keyboard Toggle)
+            Column(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .offset { IntOffset(ballOffsetX.roundToInt(), ballOffsetY.roundToInt()) }
-                    .size(46.dp)
                     .pointerInput(Unit) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
                             ballOffsetX = (ballOffsetX + dragAmount.x).coerceIn(-(boxSize.width - 140f).coerceAtLeast(100f), 0f)
-                            ballOffsetY = (ballOffsetY + dragAmount.y).coerceIn(16f, (boxSize.height - 140f).coerceAtLeast(160f))
+                            ballOffsetY = (ballOffsetY + dragAmount.y).coerceIn(16f, (boxSize.height - 220f).coerceAtLeast(160f))
                         }
-                    }
-                    .clickable { showControlPanel = true },
+                    },
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.Tune,
-                        contentDescription = "控制面板",
-                        tint = AccentCyan,
-                        modifier = Modifier.size(22.dp),
-                    )
+                // Main UU Control Ball
+                Surface(
+                    color = SurfaceDark.copy(alpha = 0.86f),
+                    shape = CircleShape,
+                    border = BorderStroke(1.5.dp, AccentCyan.copy(alpha = 0.85f)),
+                    shadowElevation = 8.dp,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clickable { showControlPanel = true },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = "控制面板",
+                            tint = AccentCyan,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                }
+
+                // Quick Direct-to-Screen Keyboard Ball (pops system keyboard without any input box!)
+                Surface(
+                    color = if (directKeyboardOpen) AccentCyan.copy(alpha = 0.9f) else SurfaceDark.copy(alpha = 0.84f),
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, if (directKeyboardOpen) AccentCyan else BorderSubtle),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clickable { directKeyboardOpen = !directKeyboardOpen },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (directKeyboardOpen) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
+                            contentDescription = "直接输入键盘",
+                            tint = if (directKeyboardOpen) BgDark else TextPrimary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                }
+
+                // Quick Mouse Touchpad Toggle Ball
+                Surface(
+                    color = if (touchMode == TouchMode.TOUCHPAD) AccentGreen.copy(alpha = 0.9f) else SurfaceDark.copy(alpha = 0.84f),
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, if (touchMode == TouchMode.TOUCHPAD) AccentGreen else BorderSubtle),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clickable {
+                            touchMode = if (touchMode == TouchMode.DIRECT) TouchMode.TOUCHPAD else TouchMode.DIRECT
+                            if (touchMode == TouchMode.DIRECT && isDraggingMouse) {
+                                session.sendMouseUp("left")
+                                isDraggingMouse = false
+                            }
+                            toastMsg = if (touchMode == TouchMode.TOUCHPAD) {
+                                "鼠标模式：滑动移光标，轻点左键，长按右键"
+                            } else {
+                                "触屏模式：点哪按哪，上下滑滚动"
+                            }
+                        },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (touchMode == TouchMode.TOUCHPAD) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                            contentDescription = "切换鼠标/触屏模式",
+                            tint = if (touchMode == TouchMode.TOUCHPAD) BgDark else TextPrimary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
                 }
             }
         }
 
-        // Collapsible Bottom Input & Quick-Keys Dock
-        if (showBottomDock) {
-            Column(
+        // Slim Keyboard Accessory Bar (ONLY visible while direct system keyboard is open!)
+        if (directKeyboardOpen) {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(SurfaceDark)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Surface(
+                    color = SurfaceVariantDark,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.6f)),
+                    modifier = Modifier.clickable { directKeyboardOpen = false },
                 ) {
-                    QUICK_KEYS.forEach { item ->
-                        Surface(
-                            color = if (item.accent) AccentCyan.copy(alpha = 0.16f) else SurfaceVariantDark,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, if (item.accent) AccentCyan.copy(alpha = 0.5f) else BorderSubtle),
-                            modifier = Modifier.clickable { session.sendKey(item.key) },
-                        ) {
-                            Text(
-                                text = item.label,
-                                color = if (item.accent) AccentCyan else TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = if (item.accent) FontWeight.SemiBold else FontWeight.Normal,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    OutlinedTextField(
-                        value = inputText,
-                        onValueChange = { inputText = it },
-                        placeholder = { Text("输入指令给 Agent（支持语音输入）…", fontSize = 13.sp) },
-                        maxLines = 3,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AccentCyan,
-                            unfocusedBorderColor = BorderSubtle,
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary,
-                            focusedContainerColor = BgDark,
-                            unfocusedContainerColor = BgDark,
-                        ),
+                    Text(
+                        text = "收起",
+                        color = AccentAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                     )
-
+                }
+                KEYBOARD_ACCESSORY_KEYS.forEach { item ->
                     Surface(
-                        color = if (autoEnter) AccentCyan.copy(alpha = 0.22f) else SurfaceVariantDark,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, if (autoEnter) AccentCyan else BorderSubtle),
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clickable { autoEnter = !autoEnter },
+                        color = if (item.accent) AccentCyan.copy(alpha = 0.2f) else SurfaceVariantDark,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, if (item.accent) AccentCyan else BorderSubtle),
+                        modifier = Modifier.clickable { session.sendKey(item.key) },
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.KeyboardReturn,
-                                contentDescription = "发送后自动回车",
-                                tint = if (autoEnter) AccentCyan else TextSecondary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-
-                    Surface(
-                        color = if (inputText.isNotBlank()) AccentCyan else SurfaceVariantDark,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clickable(enabled = inputText.isNotBlank()) {
-                                val toSend = inputText
-                                inputText = ""
-                                session.sendText(toSend, autoEnter)
-                            },
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = "发送",
-                                tint = if (inputText.isNotBlank()) BgDark else TextSecondary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
+                        Text(
+                            text = item.label,
+                            color = if (item.accent) AccentCyan else TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = if (item.accent) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
                     }
                 }
             }
@@ -682,7 +773,6 @@ fun ViewerScreen(
                     .clickable(enabled = false) {},
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
-                    // Panel Header
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -722,7 +812,7 @@ fun ViewerScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Row 1: Core UU-style Action Tiles
+                    // Row 1
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -777,7 +867,7 @@ fun ViewerScreen(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Row 2: Control & Display Tiles
+                    // Row 2
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -789,8 +879,9 @@ fun ViewerScreen(
                             modifier = Modifier.weight(1f),
                             onClick = {
                                 touchMode = if (touchMode == TouchMode.DIRECT) TouchMode.TOUCHPAD else TouchMode.DIRECT
+                                showControlPanel = false
                                 toastMsg = if (touchMode == TouchMode.TOUCHPAD) {
-                                    "触控板模式：滑动移动光标，轻点左键，长按右键"
+                                    "鼠标模式：滑动移光标，底部可左/右键与拖拽"
                                 } else {
                                     "触屏直点模式：点哪按哪，上下滑滚动"
                                 }
@@ -798,12 +889,12 @@ fun ViewerScreen(
                         )
                         ControlPanelTile(
                             icon = Icons.Rounded.Keyboard,
-                            label = if (showBottomDock) "隐藏输入栏" else "显示输入栏",
-                            active = showBottomDock,
+                            label = if (directKeyboardOpen) "关闭键盘" else "呼出键盘",
+                            active = directKeyboardOpen,
                             modifier = Modifier.weight(1f),
                             onClick = {
-                                showBottomDock = !showBottomDock
                                 showControlPanel = false
+                                directKeyboardOpen = !directKeyboardOpen
                             },
                         )
                         ControlPanelTile(
@@ -844,7 +935,6 @@ fun ViewerScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Row 3: Crop Focus Presets
                     Text("区域聚焦裁切", color = TextSecondary, fontSize = 11.sp)
                     Spacer(modifier = Modifier.height(5.dp))
                     Row(
@@ -880,7 +970,6 @@ fun ViewerScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Row 4: System Shortcuts (like UU Remote quick system bar)
                     Text("系统快捷操作", color = TextSecondary, fontSize = 11.sp)
                     Spacer(modifier = Modifier.height(5.dp))
                     Row(
@@ -946,6 +1035,28 @@ fun ViewerScreen(
             onRefresh = onRefreshTargets,
             onSelectTarget = onSwitchTarget,
             onDismiss = { showTargetSwitcher = false },
+        )
+    }
+}
+
+@Composable
+private fun MouseActionChip(
+    label: String,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = if (active) AccentGreen.copy(alpha = 0.25f) else SurfaceVariantDark,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, if (active) AccentGreen else BorderSubtle),
+        modifier = Modifier.clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            color = if (active) AccentGreen else TextPrimary,
+            fontSize = 12.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
         )
     }
 }
