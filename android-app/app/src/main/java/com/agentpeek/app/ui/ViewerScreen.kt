@@ -11,9 +11,13 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +54,7 @@ import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ScreenRotation
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
@@ -80,10 +85,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
@@ -104,6 +111,7 @@ import com.agentpeek.app.network.AgentPeekClient
 import com.agentpeek.app.network.WindowStreamSession
 import kotlinx.coroutines.delay
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -150,6 +158,7 @@ fun ViewerScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val haptic = LocalHapticFeedback.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val imeFocusRequester = remember { FocusRequester() }
     val streamState by session.state.collectAsState()
@@ -165,8 +174,8 @@ fun ViewerScreen(
     var selectedPreset by remember(target.targetId) { mutableStateOf<ViewCropPreset?>(defaultPreset) }
     var activeCrop by remember(target.targetId) { mutableStateOf<List<Float>?>(defaultPreset.crop) }
     var quality by remember { mutableStateOf(StreamQuality.LOSSLESS) }
-    var touchMode by remember { mutableStateOf(TouchMode.DIRECT) }
-    var isDraggingMouse by remember { mutableStateOf(false) }
+    var touchMode by remember { mutableStateOf(TouchMode.TOUCHPAD) }
+    var isDragSelecting by remember { mutableStateOf(false) }
     var isLandscape by remember { mutableStateOf(false) }
 
     // Direct-to-screen keyboard mode (NO visible input box!)
@@ -185,11 +194,10 @@ fun ViewerScreen(
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
-    var scrollAccumulator by remember { mutableFloatStateOf(0f) }
 
-    // Draggable UU Floating Ball offset (px relative to top-end)
-    var ballOffsetX by remember { mutableFloatStateOf(-16f) }
-    var ballOffsetY by remember { mutableFloatStateOf(180f) }
+    // Thumb-friendly default floating dock offset (relative to BottomEnd!)
+    var ballOffsetX by remember { mutableFloatStateOf(-14f) }
+    var ballOffsetY by remember { mutableFloatStateOf(-96f) }
 
     // Toast feedback banner
     var toastMsg by remember { mutableStateOf<String?>(null) }
@@ -200,7 +208,6 @@ fun ViewerScreen(
         }
     }
 
-    // Open/close system keyboard cleanly when directKeyboardOpen toggles
     LaunchedEffect(directKeyboardOpen) {
         if (directKeyboardOpen) {
             imeBuffer = TextFieldValue(IME_SENTINEL, selection = TextRange(IME_SENTINEL.length))
@@ -228,11 +235,10 @@ fun ViewerScreen(
         }
     }
 
-    // Visual tap ripple feedback
     var tapIndicator by remember { mutableStateOf<Offset?>(null) }
     LaunchedEffect(tapIndicator) {
         if (tapIndicator != null) {
-            delay(240)
+            delay(220)
             tapIndicator = null
         }
     }
@@ -246,9 +252,9 @@ fun ViewerScreen(
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         session.connect(activeCrop, quality)
         onDispose {
-            if (isDraggingMouse) {
+            if (isDragSelecting) {
                 session.sendMouseUp("left")
-                isDraggingMouse = false
+                isDragSelecting = false
             }
             session.disconnect()
         }
@@ -316,11 +322,10 @@ fun ViewerScreen(
             .navigationBarsPadding()
             .imePadding(),
     ) {
-        // Hidden 1dp IME bridge: streams Chinese/English/Voice directly to the PC screen with NO visible input box!
+        // Hidden 1dp IME bridge: streams Chinese/English/Voice directly to the PC screen with NO visible input box
         BasicTextField(
             value = imeBuffer,
             onValueChange = { newVal ->
-                // If user is mid-composition (e.g. typing Pinyin), wait until IME commits the characters
                 if (newVal.composition != null) {
                     imeBuffer = newVal
                     return@BasicTextField
@@ -328,7 +333,6 @@ fun ViewerScreen(
 
                 val txt = newVal.text
                 if (txt.isEmpty()) {
-                    // Sentinel space was deleted -> send Backspace directly to PC!
                     session.sendKey("backspace")
                     imeBuffer = TextFieldValue(IME_SENTINEL, selection = TextRange(IME_SENTINEL.length))
                 } else if (txt != IME_SENTINEL) {
@@ -356,7 +360,7 @@ fun ViewerScreen(
                 .focusRequester(imeFocusRequester),
         )
 
-        // Immersive Full-Bleed Canvas with UU Floating Ball + Mouse Controls Overlay
+        // Immersive Full-Bleed Canvas with Unified UU Gesture Engine
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -365,73 +369,162 @@ fun ViewerScreen(
                 .clipToBounds()
                 .onSizeChanged { boxSize = it }
                 .pointerInput(streamState.frameWidth, streamState.frameHeight, touchMode) {
-                    detectTapGestures(
-                        onTap = { pos ->
-                            tapIndicator = pos
+                    var lastTapTime = 0L
+                    var lastTapPos = Offset.Zero
+
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val downPos = firstDown.position
+                        val downTime = System.currentTimeMillis()
+                        val isSecondTap = (downTime - lastTapTime) < 300L &&
+                            hypot(downPos.x - lastTapPos.x, downPos.y - lastTapPos.y) < 75f
+
+                        var prevPos = downPos
+                        var moved = false
+                        var multiTouch = false
+                        var longPressFired = false
+                        var dragSelectStarted = false
+                        var scrollAcc = 0f
+                        var moveRemainderX = 0f
+                        var moveRemainderY = 0f
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val activeChanges = event.changes.filter { it.pressed }
+                            if (activeChanges.isEmpty()) break
+
+                            if (activeChanges.size >= 2) {
+                                multiTouch = true
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = true)
+
+                                if (abs(zoomChange - 1f) > 0.025f || scale > 1.05f) {
+                                    // Pinch-to-zoom / zoomed pan
+                                    val newScale = (scale * zoomChange).coerceIn(1f, 5f)
+                                    scale = newScale
+                                    if (newScale <= 1.02f) {
+                                        scale = 1f
+                                        offset = Offset.Zero
+                                    } else {
+                                        val maxX = (boxSize.width * (newScale - 1f)) / 2f
+                                        val maxY = (boxSize.height * (newScale - 1f)) / 2f
+                                        offset = Offset(
+                                            x = (offset.x + panChange.x).coerceIn(-maxX, maxX),
+                                            y = (offset.y + panChange.y).coerceIn(-maxY, maxY),
+                                        )
+                                    }
+                                } else {
+                                    // Two-finger parallel vertical drag = silky smooth PC scroll wheel!
+                                    scrollAcc += panChange.y
+                                    val threshold = 26f
+                                    if (abs(scrollAcc) >= threshold) {
+                                        val steps = (scrollAcc / threshold).toInt()
+                                        scrollAcc -= steps * threshold
+                                        if (touchMode == TouchMode.TOUCHPAD) {
+                                            session.sendScrollHere(steps)
+                                        } else {
+                                            mapTouchToNormalized(centroid)?.let { (nx, ny) ->
+                                                session.sendScroll(nx, ny, steps)
+                                            }
+                                        }
+                                    }
+                                }
+                                activeChanges.forEach { it.consume() }
+                            } else if (!multiTouch) {
+                                val change = activeChanges.first()
+                                val pos = change.position
+                                val delta = pos - prevPos
+                                prevPos = pos
+
+                                val totalDist = hypot(pos.x - downPos.x, pos.y - downPos.y)
+                                if (!moved && totalDist > 12f) {
+                                    moved = true
+                                }
+
+                                if (moved) {
+                                    change.consume()
+                                    if (touchMode == TouchMode.TOUCHPAD) {
+                                        // Double-tap-and-hold drag = left-button drag (select text / move window)!
+                                        if (isSecondTap && !dragSelectStarted) {
+                                            dragSelectStarted = true
+                                            isDragSelecting = true
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            session.sendMouseDown("left")
+                                        }
+                                        // Smooth pointer acceleration curve (precise slow, fast flick across screen)
+                                        val speed = hypot(delta.x, delta.y)
+                                        val gain = when {
+                                            speed < 4f -> 0.85f
+                                            speed < 12f -> 1.4f
+                                            speed < 28f -> 2.1f
+                                            else -> 2.8f
+                                        }
+                                        moveRemainderX += delta.x * gain
+                                        moveRemainderY += delta.y * gain
+                                        val sendDx = moveRemainderX.toInt()
+                                        val sendDy = moveRemainderY.toInt()
+                                        if (sendDx != 0 || sendDy != 0) {
+                                            moveRemainderX -= sendDx
+                                            moveRemainderY -= sendDy
+                                            session.sendMouseMove(sendDx, sendDy)
+                                        }
+                                    } else {
+                                        // Direct touch mode
+                                        if (scale > 1.05f) {
+                                            val maxX = (boxSize.width * (scale - 1f)) / 2f
+                                            val maxY = (boxSize.height * (scale - 1f)) / 2f
+                                            offset = Offset(
+                                                x = (offset.x + delta.x).coerceIn(-maxX, maxX),
+                                                y = (offset.y + delta.y).coerceIn(-maxY, maxY),
+                                            )
+                                        } else {
+                                            scrollAcc += delta.y
+                                            val threshold = 34f
+                                            if (abs(scrollAcc) >= threshold) {
+                                                val steps = (scrollAcc / threshold).toInt()
+                                                scrollAcc -= steps * threshold
+                                                mapTouchToNormalized(pos)?.let { (nx, ny) ->
+                                                    session.sendScroll(nx, ny, steps * 2)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Long-press right-click (460ms stationary hold)
+                                    val heldMs = System.currentTimeMillis() - downTime
+                                    if (!longPressFired && heldMs >= 460L) {
+                                        longPressFired = true
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        tapIndicator = pos
+                                        if (touchMode == TouchMode.TOUCHPAD) {
+                                            session.sendMouseClickHere("right")
+                                        } else {
+                                            mapTouchToNormalized(pos)?.let { (nx, ny) ->
+                                                session.sendClick(nx, ny, "right")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Gesture ended (all fingers lifted)
+                        if (dragSelectStarted) {
+                            session.sendMouseUp("left")
+                            isDragSelecting = false
+                        } else if (!moved && !multiTouch && !longPressFired) {
+                            // Instant left-click with ZERO double-tap wait latency!
+                            tapIndicator = downPos
                             if (touchMode == TouchMode.TOUCHPAD) {
                                 session.sendMouseClickHere("left")
                             } else {
-                                mapTouchToNormalized(pos)?.let { (nx, ny) ->
+                                mapTouchToNormalized(downPos)?.let { (nx, ny) ->
                                     session.sendClick(nx, ny, "left")
                                 }
                             }
-                        },
-                        onDoubleTap = { pos ->
-                            tapIndicator = pos
-                            if (touchMode == TouchMode.TOUCHPAD) {
-                                session.sendMouseClickHere("double")
-                            } else {
-                                mapTouchToNormalized(pos)?.let { (nx, ny) ->
-                                    session.sendClick(nx, ny, "double")
-                                }
-                            }
-                        },
-                        onLongPress = { pos ->
-                            tapIndicator = pos
-                            if (touchMode == TouchMode.TOUCHPAD) {
-                                session.sendMouseClickHere("right")
-                            } else {
-                                mapTouchToNormalized(pos)?.let { (nx, ny) ->
-                                    session.sendClick(nx, ny, "right")
-                                }
-                            }
-                        },
-                    )
-                }
-                .pointerInput(streamState.frameWidth, streamState.frameHeight, touchMode) {
-                    detectTransformGestures { centroid, pan, zoom, _ ->
-                        if (abs(zoom - 1f) > 0.01f || scale > 1.05f) {
-                            val newScale = (scale * zoom).coerceIn(1f, 5f)
-                            scale = newScale
-                            if (newScale <= 1.02f) {
-                                scale = 1f
-                                offset = Offset.Zero
-                            } else {
-                                val maxX = (boxSize.width * (newScale - 1f)) / 2f
-                                val maxY = (boxSize.height * (newScale - 1f)) / 2f
-                                offset = Offset(
-                                    x = (offset.x + pan.x).coerceIn(-maxX, maxX),
-                                    y = (offset.y + pan.y).coerceIn(-maxY, maxY),
-                                )
-                            }
-                        } else if (touchMode == TouchMode.TOUCHPAD) {
-                            // UU-style smooth relative touchpad cursor movement
-                            val dx = (pan.x * 1.7f).roundToInt()
-                            val dy = (pan.y * 1.7f).roundToInt()
-                            if (dx != 0 || dy != 0) {
-                                session.sendMouseMove(dx, dy)
-                            }
-                        } else {
-                            // Direct mode at 1x scale: vertical drag scrolls the PC window
-                            scrollAccumulator += pan.y
-                            val threshold = 42f
-                            if (abs(scrollAccumulator) >= threshold) {
-                                val steps = (scrollAccumulator / threshold).toInt()
-                                scrollAccumulator -= steps * threshold
-                                mapTouchToNormalized(centroid)?.let { (nx, ny) ->
-                                    session.sendScroll(nx, ny, steps * 2)
-                                }
-                            }
+                            lastTapTime = System.currentTimeMillis()
+                            lastTapPos = downPos
                         }
                     }
                 },
@@ -504,6 +597,21 @@ fun ViewerScreen(
                     }
                 }
 
+                if (isDragSelecting) {
+                    Surface(
+                        color = AccentGreen.copy(alpha = 0.9f),
+                        shape = RoundedCornerShape(20.dp),
+                    ) {
+                        Text(
+                            text = "划选/拖拽中",
+                            color = BgDark,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+
                 if (scale > 1.15f) {
                     Surface(
                         color = AccentGreen.copy(alpha = 0.88f),
@@ -555,36 +663,42 @@ fun ViewerScreen(
                 }
             }
 
-            // UU-Style Compact Mouse Button Bar (shown at bottom when in Touchpad Mouse Mode!)
+            // One-Handed Edge Virtual Scroll Wheel Strip (left-lower edge, thumb-friendly in bed!)
             if (touchMode == TouchMode.TOUCHPAD && !directKeyboardOpen) {
+                var wheelAcc by remember { mutableFloatStateOf(0f) }
                 Surface(
-                    color = SurfaceDark.copy(alpha = 0.86f),
-                    shape = RoundedCornerShape(24.dp),
-                    border = BorderStroke(1.dp, BorderSubtle),
+                    color = SurfaceDark.copy(alpha = 0.62f),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, BorderSubtle.copy(alpha = 0.75f)),
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 14.dp),
+                        .align(Alignment.BottomStart)
+                        .padding(start = 10.dp, bottom = 96.dp)
+                        .width(34.dp)
+                        .height(132.dp)
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onDragEnd = { wheelAcc = 0f },
+                                onVerticalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    wheelAcc += dragAmount
+                                    val stepPx = 22f
+                                    if (abs(wheelAcc) >= stepPx) {
+                                        val steps = (wheelAcc / stepPx).toInt()
+                                        wheelAcc -= steps * stepPx
+                                        // Drag down -> scroll down (-), drag up -> scroll up (+)
+                                        session.sendScrollHere(-steps * 2)
+                                    }
+                                },
+                            )
+                        },
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        MouseActionChip("左键") { session.sendMouseClickHere("left") }
-                        MouseActionChip(
-                            label = if (isDraggingMouse) "松开拖拽" else "按住拖拽",
-                            active = isDraggingMouse,
-                        ) {
-                            isDraggingMouse = !isDraggingMouse
-                            if (isDraggingMouse) {
-                                session.sendMouseDown("left")
-                            } else {
-                                session.sendMouseUp("left")
-                            }
-                        }
-                        MouseActionChip("右键") { session.sendMouseClickHere("right") }
-                        MouseActionChip("滚轮↑") { session.sendScrollHere(3) }
-                        MouseActionChip("滚轮↓") { session.sendScrollHere(-3) }
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.SwapVert,
+                            contentDescription = "单手滚轮条",
+                            tint = AccentCyan.copy(alpha = 0.85f),
+                            modifier = Modifier.size(20.dp),
+                        )
                     }
                 }
             }
@@ -598,7 +712,7 @@ fun ViewerScreen(
                     border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.5f)),
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = if (touchMode == TouchMode.TOUCHPAD) 62.dp else 14.dp),
+                        .padding(bottom = 16.dp),
                 ) {
                     Text(
                         text = activeToast,
@@ -614,23 +728,25 @@ fun ViewerScreen(
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     drawCircle(
                         color = AccentCyan.copy(alpha = 0.75f),
-                        radius = 22f,
+                        radius = 20f,
                         center = pt,
-                        style = Stroke(width = 4f),
+                        style = Stroke(width = 3.5f),
                     )
                 }
             }
 
-            // UU Remote-Style Draggable Floating Dock (Control Ball + Direct Keyboard Toggle)
+            // Thumb-Friendly Draggable Floating Dock (defaults to lower-right!)
             Column(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
+                    .align(Alignment.BottomEnd)
                     .offset { IntOffset(ballOffsetX.roundToInt(), ballOffsetY.roundToInt()) }
                     .pointerInput(Unit) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
-                            ballOffsetX = (ballOffsetX + dragAmount.x).coerceIn(-(boxSize.width - 140f).coerceAtLeast(100f), 0f)
-                            ballOffsetY = (ballOffsetY + dragAmount.y).coerceIn(16f, (boxSize.height - 220f).coerceAtLeast(160f))
+                            val minX = -(boxSize.width - 140f).coerceAtLeast(100f)
+                            val minY = -(boxSize.height - 220f).coerceAtLeast(160f)
+                            ballOffsetX = (ballOffsetX + dragAmount.x).coerceIn(minX, 0f)
+                            ballOffsetY = (ballOffsetY + dragAmount.y).coerceIn(minY, -16f)
                         }
                     },
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -656,7 +772,7 @@ fun ViewerScreen(
                     }
                 }
 
-                // Quick Direct-to-Screen Keyboard Ball (pops system keyboard without any input box!)
+                // Direct-to-Screen Keyboard Toggle
                 Surface(
                     color = if (directKeyboardOpen) AccentCyan.copy(alpha = 0.9f) else SurfaceDark.copy(alpha = 0.84f),
                     shape = CircleShape,
@@ -676,7 +792,7 @@ fun ViewerScreen(
                     }
                 }
 
-                // Quick Mouse Touchpad Toggle Ball
+                // Mouse Touchpad / Direct Touch Toggle
                 Surface(
                     color = if (touchMode == TouchMode.TOUCHPAD) AccentGreen.copy(alpha = 0.9f) else SurfaceDark.copy(alpha = 0.84f),
                     shape = CircleShape,
@@ -686,14 +802,10 @@ fun ViewerScreen(
                         .size(40.dp)
                         .clickable {
                             touchMode = if (touchMode == TouchMode.DIRECT) TouchMode.TOUCHPAD else TouchMode.DIRECT
-                            if (touchMode == TouchMode.DIRECT && isDraggingMouse) {
-                                session.sendMouseUp("left")
-                                isDraggingMouse = false
-                            }
                             toastMsg = if (touchMode == TouchMode.TOUCHPAD) {
-                                "鼠标模式：滑动移光标，轻点左键，长按右键"
+                                "触控板：滑动移光标 · 双指滚轮 · 双击按住划选"
                             } else {
-                                "触屏模式：点哪按哪，上下滑滚动"
+                                "触屏直点：点哪按哪 · 上下滑滚动"
                             }
                         },
                 ) {
@@ -709,7 +821,7 @@ fun ViewerScreen(
             }
         }
 
-        // Slim Keyboard Accessory Bar (ONLY visible while direct system keyboard is open!)
+        // Slim Keyboard Accessory Bar (ONLY visible while direct system keyboard is open)
         if (directKeyboardOpen) {
             Row(
                 modifier = Modifier
@@ -812,7 +924,6 @@ fun ViewerScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Row 1
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -867,7 +978,6 @@ fun ViewerScreen(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Row 2
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -881,9 +991,9 @@ fun ViewerScreen(
                                 touchMode = if (touchMode == TouchMode.DIRECT) TouchMode.TOUCHPAD else TouchMode.DIRECT
                                 showControlPanel = false
                                 toastMsg = if (touchMode == TouchMode.TOUCHPAD) {
-                                    "鼠标模式：滑动移光标，底部可左/右键与拖拽"
+                                    "触控板：滑动移光标 · 双指滚轮 · 双击按住划选"
                                 } else {
-                                    "触屏直点模式：点哪按哪，上下滑滚动"
+                                    "触屏直点：点哪按哪 · 上下滑滚动"
                                 }
                             },
                         )
@@ -1035,28 +1145,6 @@ fun ViewerScreen(
             onRefresh = onRefreshTargets,
             onSelectTarget = onSwitchTarget,
             onDismiss = { showTargetSwitcher = false },
-        )
-    }
-}
-
-@Composable
-private fun MouseActionChip(
-    label: String,
-    active: Boolean = false,
-    onClick: () -> Unit,
-) {
-    Surface(
-        color = if (active) AccentGreen.copy(alpha = 0.25f) else SurfaceVariantDark,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, if (active) AccentGreen else BorderSubtle),
-        modifier = Modifier.clickable(onClick = onClick),
-    ) {
-        Text(
-            text = label,
-            color = if (active) AccentGreen else TextPrimary,
-            fontSize = 12.sp,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
         )
     }
 }

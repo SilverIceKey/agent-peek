@@ -501,8 +501,9 @@ def encode_frame(
     max_width: int = 0,
     quality: int = 92,
     fmt: str = "jpeg",
+    fast: bool = False,
 ) -> Tuple[bytes, int, int]:
-    """Applies optional normalized crop (x, y, w, h), optional high-quality resize, and encodes PNG or 4:4:4 JPEG."""
+    """Applies optional normalized crop (x, y, w, h), optional resize, and encodes PNG or JPEG."""
     w, h = img.size
     if crop is not None:
         cx, cy, cw, ch = crop
@@ -520,14 +521,18 @@ def encode_frame(
     cw, ch = img.size
     if max_width > 0 and cw > max_width:
         scale = max_width / float(cw)
-        img = img.resize((max_width, max(1, int(ch * scale))), Image.Resampling.LANCZOS)
+        resample = Image.Resampling.BILINEAR if fast else Image.Resampling.LANCZOS
+        img = img.resize((max_width, max(1, int(ch * scale))), resample)
 
     buf = io.BytesIO()
-    if fmt.lower() == "png":
+    if fmt.lower() == "png" and not fast:
         img.save(buf, format="PNG", compress_level=1)
     else:
-        # subsampling=0 (4:4:4) preserves crisp text edges on dark IDE themes
-        img.save(buf, format="JPEG", quality=max(50, min(98, quality)), subsampling=0, optimize=False)
+        # fast=True uses standard 4:2:0 JPEG for ultra-low-latency 24fps cursor/scroll motion;
+        # fast=False uses 4:4:4 (subsampling=0) for razor-sharp static text.
+        subsampling = 2 if fast else 0
+        q = max(45, min(95, quality))
+        img.save(buf, format="JPEG", quality=q, subsampling=subsampling, optimize=False)
     return buf.getvalue(), img.size[0], img.size[1]
 
 

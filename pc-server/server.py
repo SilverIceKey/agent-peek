@@ -232,11 +232,18 @@ async def ws_stream(websocket: WebSocket, target: str):
         "quality": 92,
         "max_width": 0,  # 0 = native 1:1 resolution
         "format": "png",
-        "fps": 8,
+        "fps": 10,
         "force_frame": True,
+        "interactive_until": 0.0,
+        "need_sharp_refresh": False,
         "closed": False,
         "last_clip": None,
     }
+
+    def mark_interactive(duration: float = 0.45) -> None:
+        state["interactive_until"] = max(state["interactive_until"], time.monotonic() + duration)
+        state["force_frame"] = True
+        state["need_sharp_refresh"] = True
 
     async def recv_loop():
         try:
@@ -268,33 +275,33 @@ async def ws_stream(websocket: WebSocket, target: str):
                     await asyncio.to_thread(
                         send_click, hwnd, nx, ny, btn, state["crop"], monitor_id
                     )
-                    state["force_frame"] = True
+                    mark_interactive(0.35)
 
                 elif mtype == "mouse_move":
                     dx = int(msg.get("dx", 0))
                     dy = int(msg.get("dy", 0))
                     await asyncio.to_thread(move_cursor_relative, dx, dy)
-                    state["force_frame"] = True
+                    mark_interactive(0.45)
 
                 elif mtype == "mouse_click_here":
                     btn = str(msg.get("button", "left"))
                     await asyncio.to_thread(click_at_current_cursor, btn)
-                    state["force_frame"] = True
+                    mark_interactive(0.35)
 
                 elif mtype == "mouse_down":
                     btn = str(msg.get("button", "left"))
                     await asyncio.to_thread(mouse_button_down, btn)
-                    state["force_frame"] = True
+                    mark_interactive(0.5)
 
                 elif mtype == "mouse_up":
                     btn = str(msg.get("button", "left"))
                     await asyncio.to_thread(mouse_button_up, btn)
-                    state["force_frame"] = True
+                    mark_interactive(0.35)
 
                 elif mtype == "scroll_here":
                     delta = int(msg.get("delta", -2))
                     await asyncio.to_thread(scroll_at_current_cursor, delta)
-                    state["force_frame"] = True
+                    mark_interactive(0.45)
 
                 elif mtype == "scroll":
                     nx = float(msg.get("nx", 0.5))
@@ -303,18 +310,18 @@ async def ws_stream(websocket: WebSocket, target: str):
                     await asyncio.to_thread(
                         send_scroll, hwnd, nx, ny, delta, state["crop"], monitor_id
                     )
-                    state["force_frame"] = True
+                    mark_interactive(0.45)
 
                 elif mtype == "text":
                     text = str(msg.get("text", ""))
                     enter = bool(msg.get("enter", False))
                     await asyncio.to_thread(send_text, hwnd, text, enter)
-                    state["force_frame"] = True
+                    mark_interactive(0.35)
 
                 elif mtype == "key":
                     key = str(msg.get("key", ""))
                     await asyncio.to_thread(send_key, hwnd, key)
-                    state["force_frame"] = True
+                    mark_interactive(0.35)
 
                 elif mtype == "portrait" and hwnd is not None:
                     enable = bool(msg.get("enable", True))
@@ -404,19 +411,44 @@ async def ws_stream(websocket: WebSocket, target: str):
                 except Exception:
                     cur_pos = (-1, -1)
                 cursor_moved = cur_pos != last_cursor
+                if cursor_moved:
+                    mark_interactive(0.35)
 
+                is_interactive = now < state["interactive_until"]
                 similar, curr_thumb = await asyncio.to_thread(frames_similar, prev_thumb, img)
-                should_send = state["force_frame"] or cursor_moved or (not similar) or (now - last_sent >= 1.5)
+                need_idle_sharp = (not is_interactive) and state["need_sharp_refresh"]
+                should_send = (
+                    state["force_frame"]
+                    or cursor_moved
+                    or need_idle_sharp
+                    or (not similar)
+                    or (now - last_sent >= 1.5)
+                )
 
                 if should_send:
                     last_cursor = cur_pos
+                    if is_interactive:
+                        # High-FPS fast JPEG during active cursor/scroll motion (silky smooth!)
+                        enc_fmt = "jpeg"
+                        enc_q = 76
+                        enc_max_w = 1280 if state["max_width"] == 0 else min(1280, state["max_width"])
+                        enc_fast = True
+                    else:
+                        # Razor-sharp full-res PNG / 4:4:4 JPEG as soon as motion settles!
+                        enc_fmt = state["format"]
+                        enc_q = state["quality"]
+                        enc_max_w = state["max_width"]
+                        enc_fast = False
+                        state["need_sharp_refresh"] = False
+
                     data, fw, fh = await asyncio.to_thread(
                         encode_frame,
                         img,
                         state["crop"],
-                        state["max_width"],
-                        state["quality"],
-                        state["format"],
+                        enc_max_w,
+                        enc_q,
+                        enc_fmt,
+                        enc_fast,
                     )
                     portrait_now = (
                         window_manager.is_portrait_adapted(hwnd) if hwnd is not None else False
@@ -438,9 +470,10 @@ async def ws_stream(websocket: WebSocket, target: str):
                     last_sent = now
                     state["force_frame"] = False
 
-                interval = 1.0 / max(2, state["fps"])
+                target_fps = 24 if is_interactive else max(2, state["fps"])
+                interval = 1.0 / target_fps
                 elapsed = time.monotonic() - t0
-                await asyncio.sleep(max(0.02, interval - elapsed))
+                await asyncio.sleep(max(0.012, interval - elapsed))
         except Exception:
             state["closed"] = True
 
