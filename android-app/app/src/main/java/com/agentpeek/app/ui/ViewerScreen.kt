@@ -1,6 +1,9 @@
 package com.agentpeek.app.ui
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.view.WindowManager
 import androidx.compose.foundation.BorderStroke
@@ -8,6 +11,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -21,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -32,14 +37,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.CropPortrait
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.HighQuality
-import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ScreenRotation
-import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,37 +69,46 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agentpeek.app.data.PcMonitor
 import com.agentpeek.app.data.PcWindow
 import com.agentpeek.app.data.StreamQuality
+import com.agentpeek.app.data.StreamTarget
+import com.agentpeek.app.data.TouchMode
 import com.agentpeek.app.data.ViewCropPreset
+import com.agentpeek.app.network.AgentPeekClient
 import com.agentpeek.app.network.WindowStreamSession
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
 
-private data class QuickKeyItem(val label: String, val key: String)
+private data class QuickKeyItem(val label: String, val key: String, val accent: Boolean = false)
 
 private val QUICK_KEYS = listOf(
-    QuickKeyItem("A+", "zoom_in"),
-    QuickKeyItem("A-", "zoom_out"),
+    QuickKeyItem("A+", "zoom_in", accent = true),
+    QuickKeyItem("A-", "zoom_out", accent = true),
     QuickKeyItem("Enter", "enter"),
     QuickKeyItem("Esc", "escape"),
     QuickKeyItem("Ctrl+C", "ctrl_c"),
+    QuickKeyItem("Ctrl+V", "ctrl_v"),
     QuickKeyItem("↑", "up"),
     QuickKeyItem("↓", "down"),
     QuickKeyItem("PgUp", "page_up"),
@@ -98,30 +117,56 @@ private val QUICK_KEYS = listOf(
     QuickKeyItem("退格", "backspace"),
 )
 
+private val SYSTEM_SHORTCUTS = listOf(
+    QuickKeyItem("Win 菜单", "win"),
+    QuickKeyItem("显示桌面", "win_d"),
+    QuickKeyItem("切窗口", "alt_tab"),
+    QuickKeyItem("资源管理器", "win_e"),
+    QuickKeyItem("任务管理器", "ctrl_shift_esc"),
+    QuickKeyItem("关闭窗口", "alt_f4"),
+)
+
 @Composable
 fun ViewerScreen(
-    window: PcWindow,
+    target: StreamTarget,
     session: WindowStreamSession,
+    client: AgentPeekClient,
+    host: String,
+    port: Int,
+    monitors: List<PcMonitor>,
+    windows: List<PcWindow>,
+    autoSyncClipboard: Boolean,
+    onToggleAutoSyncClipboard: (Boolean) -> Unit,
+    onRefreshTargets: () -> Unit,
+    onSwitchTarget: (StreamTarget) -> Unit,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
     val streamState by session.state.collectAsState()
 
-    // For wide IDE windows, default to RIGHT_AGENT so the Agent panel fills the vertical phone screen clearly!
-    val defaultPreset = remember(window.hwnd) {
-        if (window.isAgentOrIde && window.width > window.height * 1.2f) {
+    val defaultPreset = remember(target.targetId) {
+        if (target is StreamTarget.Window && target.window.isAgentOrIde && target.width > target.height * 1.2f) {
             ViewCropPreset.RIGHT_AGENT
         } else {
             ViewCropPreset.FULL
         }
     }
 
-    var selectedPreset by remember { mutableStateOf<ViewCropPreset?>(defaultPreset) }
-    var activeCrop by remember { mutableStateOf<List<Float>?>(defaultPreset.crop) }
+    var selectedPreset by remember(target.targetId) { mutableStateOf<ViewCropPreset?>(defaultPreset) }
+    var activeCrop by remember(target.targetId) { mutableStateOf<List<Float>?>(defaultPreset.crop) }
     var quality by remember { mutableStateOf(StreamQuality.LOSSLESS) }
+    var touchMode by remember { mutableStateOf(TouchMode.DIRECT) }
     var isLandscape by remember { mutableStateOf(false) }
-    var showBottomDock by remember { mutableStateOf(true) }
+    var showBottomDock by remember { mutableStateOf(!target.isFullDesktop) }
+
+    // UU Remote-style Floating Control Panel & Sub-dialogs
+    var showControlPanel by remember { mutableStateOf(false) }
+    var showAppLauncher by remember { mutableStateOf(false) }
+    var showClipboardDialog by remember { mutableStateOf(false) }
+    var showTargetSwitcher by remember { mutableStateOf(false) }
+
+    // Input bar state
     var inputText by remember { mutableStateOf("") }
     var autoEnter by remember { mutableStateOf(true) }
 
@@ -131,33 +176,62 @@ fun ViewerScreen(
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var scrollAccumulator by remember { mutableFloatStateOf(0f) }
 
+    // Draggable UU Floating Ball offset (px relative to top-end)
+    var ballOffsetX by remember { mutableFloatStateOf(-16f) }
+    var ballOffsetY by remember { mutableFloatStateOf(180f) }
+
+    // Toast feedback banner
+    var toastMsg by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(toastMsg) {
+        if (toastMsg != null) {
+            delay(2200)
+            toastMsg = null
+        }
+    }
+
+    // Auto-sync PC clipboard to Android clipboard when enabled
+    LaunchedEffect(streamState.pcClipboardVersion) {
+        val text = streamState.pcClipboardText
+        if (autoSyncClipboard && streamState.pcClipboardVersion > 0 && !text.isNullOrBlank()) {
+            try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("AgentPeek", text))
+                toastMsg = "已同步电脑剪切板"
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     // Visual tap ripple feedback
     var tapIndicator by remember { mutableStateOf<Offset?>(null) }
     LaunchedEffect(tapIndicator) {
         if (tapIndicator != null) {
-            delay(280)
+            delay(260)
             tapIndicator = null
         }
     }
 
-    // Keep screen awake while monitoring in bed; restore orientation on exit
     LaunchedEffect(isLandscape) {
         scale = 1f
         offset = Offset.Zero
-        // In landscape, auto-collapse the bottom input dock so the window gets maximum vertical space
-        showBottomDock = !isLandscape
+        if (isLandscape) showBottomDock = false
     }
-    DisposableEffect(Unit) {
+
+    DisposableEffect(target.targetId) {
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         session.connect(activeCrop, quality)
         onDispose {
-            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             session.disconnect()
         }
     }
 
-    // Maps a screen point inside the viewport Box to normalized [0..1] coords on the current streamed image
+    DisposableEffect(Unit) {
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
     fun mapTouchToNormalized(touch: Offset): Pair<Float, Float>? {
         val bw = boxSize.width.toFloat()
         val bh = boxSize.height.toFloat()
@@ -181,7 +255,6 @@ fun ViewerScreen(
         return nx to ny
     }
 
-    // Converts the currently zoomed viewport into a server-side native 1:1 crop!
     fun lockCurrentZoomAsCrop() {
         val topLeft = mapTouchToNormalized(Offset(0f, 0f)) ?: return
         val bottomRight = mapTouchToNormalized(Offset(boxSize.width.toFloat(), boxSize.height.toFloat())) ?: return
@@ -202,289 +275,18 @@ fun ViewerScreen(
         scale = 1f
         offset = Offset.Zero
         session.sendConfig(newCrop, quality)
+        toastMsg = "已锁定当前区域（1:1 清晰度）"
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(BgDark)
+            .background(Color.Black)
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding(),
     ) {
-        // 1. Top Slim Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(SurfaceDark)
-                .padding(horizontal = 6.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "返回窗口列表",
-                    tint = TextPrimary,
-                )
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = window.title,
-                    color = TextPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(if (streamState.connected) AccentGreen else AccentAmber)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = if (streamState.frameWidth > 0) {
-                            "${streamState.frameWidth}×${streamState.frameHeight} · ${quality.label}"
-                        } else {
-                            streamState.statusText
-                        },
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                    )
-                }
-            }
-
-            // Toggle Bottom Input/Key Dock (super handy in landscape!)
-            Surface(
-                color = if (showBottomDock) AccentCyan.copy(alpha = 0.2f) else SurfaceVariantDark,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, if (showBottomDock) AccentCyan else BorderSubtle),
-                modifier = Modifier
-                    .clickable { showBottomDock = !showBottomDock }
-                    .padding(horizontal = 7.dp, vertical = 5.dp),
-            ) {
-                Icon(
-                    imageVector = if (showBottomDock) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
-                    contentDescription = "显示/隐藏底部输入栏",
-                    tint = if (showBottomDock) AccentCyan else TextPrimary,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-
-            Spacer(modifier = Modifier.width(5.dp))
-
-            // Landscape / Portrait Orientation toggle
-            Surface(
-                color = if (isLandscape) AccentCyan.copy(alpha = 0.2f) else SurfaceVariantDark,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, if (isLandscape) AccentCyan else BorderSubtle),
-                modifier = Modifier
-                    .clickable {
-                        isLandscape = !isLandscape
-                        activity?.requestedOrientation = if (isLandscape) {
-                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                        } else {
-                            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                        }
-                    }
-                    .padding(horizontal = 7.dp, vertical = 5.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.ScreenRotation,
-                    contentDescription = "横竖屏切换",
-                    tint = if (isLandscape) AccentCyan else TextPrimary,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-
-            Spacer(modifier = Modifier.width(5.dp))
-
-            // One-tap Portrait Resize toggle (resizes PC window to phone aspect)
-            Surface(
-                color = if (streamState.isPortraitAdapted) AccentGreen.copy(alpha = 0.2f) else SurfaceVariantDark,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (streamState.isPortraitAdapted) AccentGreen else BorderSubtle,
-                ),
-                modifier = Modifier
-                    .clickable {
-                        val nextEnable = !streamState.isPortraitAdapted
-                        val aspect = if (boxSize.width > 0 && boxSize.height > 0 && !isLandscape) {
-                            (boxSize.width.toFloat() / boxSize.height.toFloat()).coerceIn(0.45f, 0.72f)
-                        } else {
-                            0.54f
-                        }
-                        if (nextEnable) {
-                            // When adapting PC window to portrait, switch to full window view
-                            selectedPreset = ViewCropPreset.FULL
-                            activeCrop = null
-                            scale = 1f
-                            offset = Offset.Zero
-                            session.sendConfig(null, quality)
-                        }
-                        session.setPortraitMode(nextEnable, aspect)
-                    }
-                    .padding(horizontal = 7.dp, vertical = 5.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.CropPortrait,
-                        contentDescription = null,
-                        tint = if (streamState.isPortraitAdapted) AccentGreen else TextPrimary,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(modifier = Modifier.width(3.dp))
-                    Text(
-                        text = if (streamState.isPortraitAdapted) "复原" else "竖屏重排",
-                        color = if (streamState.isPortraitAdapted) AccentGreen else TextPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.width(5.dp))
-
-            // Quality cycle: 原画(PNG) -> 高清(JPEG 4:4:4) -> 流畅
-            Surface(
-                color = SurfaceVariantDark,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, BorderSubtle),
-                modifier = Modifier
-                    .clickable {
-                        quality = quality.next()
-                        session.sendConfig(activeCrop, quality)
-                    }
-                    .padding(horizontal = 7.dp, vertical = 5.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.HighQuality,
-                        contentDescription = null,
-                        tint = AccentCyan,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(modifier = Modifier.width(3.dp))
-                    Text(
-                        text = quality.label,
-                        color = TextPrimary,
-                        fontSize = 11.sp,
-                    )
-                }
-            }
-
-            if (!streamState.connected) {
-                IconButton(
-                    onClick = { session.connect(activeCrop, quality) },
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "重连",
-                        tint = AccentAmber,
-                    )
-                }
-            }
-        }
-
-        // 2. View Preset Bar (IDE-friendly region focus + Lock Zoom Crop!)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(BgDark)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (scale > 1.15f) {
-                Surface(
-                    color = AccentGreen.copy(alpha = 0.22f),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, AccentGreen),
-                    modifier = Modifier.clickable { lockCurrentZoomAsCrop() },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CropFree,
-                            contentDescription = null,
-                            tint = AccentGreen,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "锁定此区域",
-                            color = AccentGreen,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-                Surface(
-                    color = AccentAmber.copy(alpha = 0.18f),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, AccentAmber),
-                    modifier = Modifier.clickable {
-                        scale = 1f
-                        offset = Offset.Zero
-                    },
-                ) {
-                    Text(
-                        text = "重置 (${String.format("%.1fx", scale)})",
-                        color = AccentAmber,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    )
-                }
-            }
-
-            ViewCropPreset.entries.forEach { preset ->
-                val selected = selectedPreset == preset
-                Surface(
-                    color = if (selected) AccentCyan.copy(alpha = 0.2f) else SurfaceDark,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, if (selected) AccentCyan else BorderSubtle),
-                    modifier = Modifier.clickable {
-                        selectedPreset = preset
-                        activeCrop = preset.crop
-                        scale = 1f
-                        offset = Offset.Zero
-                        session.sendConfig(preset.crop, quality)
-                    },
-                ) {
-                    Text(
-                        text = preset.label,
-                        color = if (selected) AccentCyan else TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                    )
-                }
-            }
-
-            if (selectedPreset == null && activeCrop != null) {
-                Surface(
-                    color = AccentGreen.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, AccentGreen),
-                ) {
-                    Text(
-                        text = "自定义区域",
-                        color = AccentGreen,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    )
-                }
-            }
-        }
-
-        // 3. Live Interactive Stream Canvas
+        // Immersive Full-Bleed Canvas with UU Floating Ball Overlay
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -492,29 +294,41 @@ fun ViewerScreen(
                 .background(Color.Black)
                 .clipToBounds()
                 .onSizeChanged { boxSize = it }
-                .pointerInput(streamState.frameWidth, streamState.frameHeight) {
+                .pointerInput(streamState.frameWidth, streamState.frameHeight, touchMode) {
                     detectTapGestures(
                         onTap = { pos ->
                             tapIndicator = pos
-                            mapTouchToNormalized(pos)?.let { (nx, ny) ->
-                                session.sendClick(nx, ny, "left")
+                            if (touchMode == TouchMode.TOUCHPAD) {
+                                session.sendMouseClickHere("left")
+                            } else {
+                                mapTouchToNormalized(pos)?.let { (nx, ny) ->
+                                    session.sendClick(nx, ny, "left")
+                                }
                             }
                         },
                         onDoubleTap = { pos ->
                             tapIndicator = pos
-                            mapTouchToNormalized(pos)?.let { (nx, ny) ->
-                                session.sendClick(nx, ny, "double")
+                            if (touchMode == TouchMode.TOUCHPAD) {
+                                session.sendMouseClickHere("double")
+                            } else {
+                                mapTouchToNormalized(pos)?.let { (nx, ny) ->
+                                    session.sendClick(nx, ny, "double")
+                                }
                             }
                         },
                         onLongPress = { pos ->
                             tapIndicator = pos
-                            mapTouchToNormalized(pos)?.let { (nx, ny) ->
-                                session.sendClick(nx, ny, "right")
+                            if (touchMode == TouchMode.TOUCHPAD) {
+                                session.sendMouseClickHere("right")
+                            } else {
+                                mapTouchToNormalized(pos)?.let { (nx, ny) ->
+                                    session.sendClick(nx, ny, "right")
+                                }
                             }
                         },
                     )
                 }
-                .pointerInput(streamState.frameWidth, streamState.frameHeight) {
+                .pointerInput(streamState.frameWidth, streamState.frameHeight, touchMode) {
                     detectTransformGestures { centroid, pan, zoom, _ ->
                         if (abs(zoom - 1f) > 0.01f || scale > 1.05f) {
                             val newScale = (scale * zoom).coerceIn(1f, 5f)
@@ -530,8 +344,15 @@ fun ViewerScreen(
                                     y = (offset.y + pan.y).coerceIn(-maxY, maxY),
                                 )
                             }
+                        } else if (touchMode == TouchMode.TOUCHPAD) {
+                            // UU-style relative touchpad cursor movement
+                            val dx = (pan.x * 1.6f).roundToInt()
+                            val dy = (pan.y * 1.6f).roundToInt()
+                            if (dx != 0 || dy != 0) {
+                                session.sendMouseMove(dx, dy)
+                            }
                         } else {
-                            // At 1x scale, vertical finger drag scrolls the PC window smoothly
+                            // Direct mode at 1x scale: vertical drag scrolls the PC window
                             scrollAccumulator += pan.y
                             val threshold = 42f
                             if (abs(scrollAccumulator) >= threshold) {
@@ -550,7 +371,7 @@ fun ViewerScreen(
             if (bmp != null) {
                 Image(
                     bitmap = bmp.asImageBitmap(),
-                    contentDescription = "电脑窗口实时画面",
+                    contentDescription = "电脑实时画面",
                     contentScale = ContentScale.Fit,
                     filterQuality = FilterQuality.High,
                     modifier = Modifier
@@ -574,23 +395,134 @@ fun ViewerScreen(
                 }
             }
 
-            if (streamState.errorMessage != null && bmp != null) {
+            // Minimal translucent top-left pill (only shows status / zoom-lock / reconnect)
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Surface(
-                    color = BgDark.copy(alpha = 0.85f),
-                    shape = RoundedCornerShape(8.dp),
+                    color = BgDark.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, BorderSubtle.copy(alpha = 0.8f)),
+                    modifier = Modifier.clickable {
+                        onRefreshTargets()
+                        showTargetSwitcher = true
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(if (streamState.connected) AccentGreen else AccentAmber)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = target.displayTitle,
+                            color = TextPrimary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.width(120.dp),
+                        )
+                    }
+                }
+
+                if (touchMode == TouchMode.TOUCHPAD) {
+                    Surface(
+                        color = AccentCyan.copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, AccentCyan),
+                        modifier = Modifier.clickable { touchMode = TouchMode.DIRECT },
+                    ) {
+                        Text(
+                            text = "触控板",
+                            color = AccentCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+
+                if (scale > 1.15f) {
+                    Surface(
+                        color = AccentGreen.copy(alpha = 0.88f),
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.clickable { lockCurrentZoomAsCrop() },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Rounded.CropFree, contentDescription = null, tint = BgDark, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text("锁定此区域", color = BgDark, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Surface(
+                        color = BgDark.copy(alpha = 0.8f),
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, AccentAmber),
+                        modifier = Modifier.clickable {
+                            scale = 1f
+                            offset = Offset.Zero
+                        },
+                    ) {
+                        Text(
+                            text = "重置",
+                            color = AccentAmber,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+
+                if (!streamState.connected) {
+                    Surface(
+                        color = AccentAmber.copy(alpha = 0.9f),
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.clickable { session.connect(activeCrop, quality) },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = BgDark, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text("重连", color = BgDark, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // Toast notification pill
+            val activeToast = toastMsg ?: streamState.errorMessage
+            if (activeToast != null && bmp != null) {
+                Surface(
+                    color = BgDark.copy(alpha = 0.88f),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.5f)),
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 8.dp),
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 14.dp),
                 ) {
                     Text(
-                        text = streamState.errorMessage ?: "",
-                        color = AccentAmber,
+                        text = activeToast,
+                        color = TextPrimary,
                         fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                     )
                 }
             }
 
+            // Tap ripple feedback
             tapIndicator?.let { pt ->
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     drawCircle(
@@ -601,9 +533,38 @@ fun ViewerScreen(
                     )
                 }
             }
+
+            // UU Remote-Style Draggable Floating Control Ball!
+            Surface(
+                color = SurfaceDark.copy(alpha = 0.86f),
+                shape = CircleShape,
+                border = BorderStroke(1.5.dp, AccentCyan.copy(alpha = 0.85f)),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset { IntOffset(ballOffsetX.roundToInt(), ballOffsetY.roundToInt()) }
+                    .size(46.dp)
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            ballOffsetX = (ballOffsetX + dragAmount.x).coerceIn(-(boxSize.width - 140f).coerceAtLeast(100f), 0f)
+                            ballOffsetY = (ballOffsetY + dragAmount.y).coerceIn(16f, (boxSize.height - 140f).coerceAtLeast(160f))
+                        }
+                    }
+                    .clickable { showControlPanel = true },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = "控制面板",
+                        tint = AccentCyan,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
         }
 
-        // 4. Bottom Bedside Control Dock (collapsible via top bar keyboard button)
+        // Collapsible Bottom Input & Quick-Keys Dock
         if (showBottomDock) {
             Column(
                 modifier = Modifier
@@ -611,7 +572,6 @@ fun ViewerScreen(
                     .background(SurfaceDark)
                     .padding(horizontal = 10.dp, vertical = 6.dp),
             ) {
-                // Quick Keys Strip (includes A+ / A- for IDE font zoom!)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -619,18 +579,17 @@ fun ViewerScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     QUICK_KEYS.forEach { item ->
-                        val isZoomKey = item.key == "zoom_in" || item.key == "zoom_out"
                         Surface(
-                            color = if (isZoomKey) AccentCyan.copy(alpha = 0.16f) else SurfaceVariantDark,
+                            color = if (item.accent) AccentCyan.copy(alpha = 0.16f) else SurfaceVariantDark,
                             shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, if (isZoomKey) AccentCyan.copy(alpha = 0.5f) else BorderSubtle),
+                            border = BorderStroke(1.dp, if (item.accent) AccentCyan.copy(alpha = 0.5f) else BorderSubtle),
                             modifier = Modifier.clickable { session.sendKey(item.key) },
                         ) {
                             Text(
                                 text = item.label,
-                                color = if (isZoomKey) AccentCyan else TextPrimary,
+                                color = if (item.accent) AccentCyan else TextPrimary,
                                 fontSize = 12.sp,
-                                fontWeight = if (isZoomKey) FontWeight.SemiBold else FontWeight.Normal,
+                                fontWeight = if (item.accent) FontWeight.SemiBold else FontWeight.Normal,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
@@ -639,7 +598,6 @@ fun ViewerScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // Native Phone Input Bar (works with Chinese IME & Voice-to-Text)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -662,7 +620,6 @@ fun ViewerScreen(
                         ),
                     )
 
-                    // Toggle Auto-Enter
                     Surface(
                         color = if (autoEnter) AccentCyan.copy(alpha = 0.22f) else SurfaceVariantDark,
                         shape = RoundedCornerShape(10.dp),
@@ -681,7 +638,6 @@ fun ViewerScreen(
                         }
                     }
 
-                    // Send Button
                     Surface(
                         color = if (inputText.isNotBlank()) AccentCyan else SurfaceVariantDark,
                         shape = RoundedCornerShape(10.dp),
@@ -704,6 +660,344 @@ fun ViewerScreen(
                     }
                 }
             }
+        }
+    }
+
+    // UU Remote-Style Bottom Control Panel Overlay
+    if (showControlPanel) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.55f))
+                .clickable { showControlPanel = false },
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Surface(
+                color = SurfaceDark.copy(alpha = 0.97f),
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                border = BorderStroke(1.dp, BorderSubtle),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .clickable(enabled = false) {},
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    // Panel Header
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            IconButton(
+                                onClick = {
+                                    showControlPanel = false
+                                    onBack()
+                                },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回首页", tint = TextPrimary)
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Column {
+                                Text(
+                                    text = target.displayTitle,
+                                    color = TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${streamState.frameWidth}×${streamState.frameHeight} · ${quality.label} · ${touchMode.label}",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                        IconButton(onClick = { showControlPanel = false }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "关闭面板", tint = TextSecondary)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Row 1: Core UU-style Action Tiles
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ControlPanelTile(
+                            icon = Icons.Rounded.DesktopWindows,
+                            label = "切换桌面/窗口",
+                            active = target.isFullDesktop,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                showControlPanel = false
+                                onRefreshTargets()
+                                showTargetSwitcher = true
+                            },
+                        )
+                        ControlPanelTile(
+                            icon = Icons.Rounded.Apps,
+                            label = "打开电脑软件",
+                            active = false,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                showControlPanel = false
+                                showAppLauncher = true
+                            },
+                        )
+                        ControlPanelTile(
+                            icon = Icons.Rounded.ContentCopy,
+                            label = "共享剪切板",
+                            active = autoSyncClipboard,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                showControlPanel = false
+                                showClipboardDialog = true
+                            },
+                        )
+                        ControlPanelTile(
+                            icon = Icons.Rounded.ScreenRotation,
+                            label = if (isLandscape) "切回竖屏" else "横屏模式",
+                            active = isLandscape,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                isLandscape = !isLandscape
+                                activity?.requestedOrientation = if (isLandscape) {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                } else {
+                                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                }
+                                showControlPanel = false
+                            },
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Row 2: Control & Display Tiles
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ControlPanelTile(
+                            icon = if (touchMode == TouchMode.TOUCHPAD) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                            label = touchMode.label,
+                            active = touchMode == TouchMode.TOUCHPAD,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                touchMode = if (touchMode == TouchMode.DIRECT) TouchMode.TOUCHPAD else TouchMode.DIRECT
+                                toastMsg = if (touchMode == TouchMode.TOUCHPAD) {
+                                    "触控板模式：滑动移动光标，轻点左键，长按右键"
+                                } else {
+                                    "触屏直点模式：点哪按哪，上下滑滚动"
+                                }
+                            },
+                        )
+                        ControlPanelTile(
+                            icon = Icons.Rounded.Keyboard,
+                            label = if (showBottomDock) "隐藏输入栏" else "显示输入栏",
+                            active = showBottomDock,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                showBottomDock = !showBottomDock
+                                showControlPanel = false
+                            },
+                        )
+                        ControlPanelTile(
+                            icon = Icons.Rounded.HighQuality,
+                            label = "画质:${quality.label}",
+                            active = quality == StreamQuality.LOSSLESS,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                quality = quality.next()
+                                session.sendConfig(activeCrop, quality)
+                            },
+                        )
+                        ControlPanelTile(
+                            icon = Icons.Rounded.CropPortrait,
+                            label = if (streamState.isPortraitAdapted) "复原窗口" else "竖屏重排",
+                            active = streamState.isPortraitAdapted,
+                            enabled = !target.isFullDesktop,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val nextEnable = !streamState.isPortraitAdapted
+                                val aspect = if (boxSize.width > 0 && boxSize.height > 0 && !isLandscape) {
+                                    (boxSize.width.toFloat() / boxSize.height.toFloat()).coerceIn(0.45f, 0.72f)
+                                } else {
+                                    0.54f
+                                }
+                                if (nextEnable) {
+                                    selectedPreset = ViewCropPreset.FULL
+                                    activeCrop = null
+                                    scale = 1f
+                                    offset = Offset.Zero
+                                    session.sendConfig(null, quality)
+                                }
+                                session.setPortraitMode(nextEnable, aspect)
+                                showControlPanel = false
+                            },
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Row 3: Crop Focus Presets
+                    Text("区域聚焦裁切", color = TextSecondary, fontSize = 11.sp)
+                    Spacer(modifier = Modifier.height(5.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        ViewCropPreset.entries.forEach { preset ->
+                            val selected = selectedPreset == preset
+                            Surface(
+                                color = if (selected) AccentCyan.copy(alpha = 0.22f) else BgDark,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, if (selected) AccentCyan else BorderSubtle),
+                                modifier = Modifier.clickable {
+                                    selectedPreset = preset
+                                    activeCrop = preset.crop
+                                    scale = 1f
+                                    offset = Offset.Zero
+                                    session.sendConfig(preset.crop, quality)
+                                    showControlPanel = false
+                                },
+                            ) {
+                                Text(
+                                    text = preset.label,
+                                    color = if (selected) AccentCyan else TextPrimary,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Row 4: System Shortcuts (like UU Remote quick system bar)
+                    Text("系统快捷操作", color = TextSecondary, fontSize = 11.sp)
+                    Spacer(modifier = Modifier.height(5.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SYSTEM_SHORTCUTS.forEach { item ->
+                            Surface(
+                                color = BgDark,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, BorderSubtle),
+                                modifier = Modifier.clickable {
+                                    session.sendKey(item.key)
+                                    showControlPanel = false
+                                },
+                            ) {
+                                Text(
+                                    text = item.label,
+                                    color = TextPrimary,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAppLauncher) {
+        AppLauncherDialog(
+            client = client,
+            host = host,
+            port = port,
+            onDismiss = { showAppLauncher = false },
+            onLaunched = { msg ->
+                toastMsg = msg
+                onRefreshTargets()
+            },
+        )
+    }
+
+    if (showClipboardDialog) {
+        ClipboardSyncDialog(
+            client = client,
+            host = host,
+            port = port,
+            autoSyncEnabled = autoSyncClipboard,
+            onToggleAutoSync = onToggleAutoSyncClipboard,
+            onDismiss = { showClipboardDialog = false },
+            onStatus = { msg -> toastMsg = msg },
+        )
+    }
+
+    if (showTargetSwitcher) {
+        TargetSwitcherDialog(
+            monitors = monitors,
+            windows = windows,
+            currentTargetId = target.targetId,
+            onRefresh = onRefreshTargets,
+            onSelectTarget = onSwitchTarget,
+            onDismiss = { showTargetSwitcher = false },
+        )
+    }
+}
+
+@Composable
+private fun ControlPanelTile(
+    icon: ImageVector,
+    label: String,
+    active: Boolean,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = when {
+            !enabled -> BgDark.copy(alpha = 0.5f)
+            active -> AccentCyan.copy(alpha = 0.2f)
+            else -> SurfaceVariantDark
+        },
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            1.dp,
+            if (active && enabled) AccentCyan else BorderSubtle,
+        ),
+        modifier = modifier.clickable(enabled = enabled, onClick = onClick),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = when {
+                    !enabled -> TextSecondary.copy(alpha = 0.4f)
+                    active -> AccentCyan
+                    else -> TextPrimary
+                },
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.height(5.dp))
+            Text(
+                text = label,
+                color = when {
+                    !enabled -> TextSecondary.copy(alpha = 0.4f)
+                    active -> AccentCyan
+                    else -> TextPrimary
+                },
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

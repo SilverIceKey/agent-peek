@@ -8,7 +8,7 @@ import win32con
 import win32gui
 import win32process
 
-from win_capture import WindowManager
+from win_capture import WindowManager, get_monitor_rect
 
 user32 = ctypes.windll.user32
 
@@ -25,6 +25,13 @@ VK_MAP = {
     "page_up": (win32con.VK_PRIOR, []),
     "page_down": (win32con.VK_NEXT, []),
     "space": (win32con.VK_SPACE, []),
+    "win": (win32con.VK_LWIN, []),
+    "win_d": (ord("D"), [win32con.VK_LWIN]),
+    "win_e": (ord("E"), [win32con.VK_LWIN]),
+    "alt_tab": (win32con.VK_TAB, [win32con.VK_MENU]),
+    "alt_f4": (win32con.VK_F4, [win32con.VK_MENU]),
+    "ctrl_shift_esc": (win32con.VK_ESCAPE, [win32con.VK_CONTROL, win32con.VK_SHIFT]),
+    "ctrl_w": (ord("W"), [win32con.VK_CONTROL]),
     "ctrl_c": (ord("C"), [win32con.VK_CONTROL]),
     "ctrl_v": (ord("V"), [win32con.VK_CONTROL]),
     "ctrl_a": (ord("A"), [win32con.VK_CONTROL]),
@@ -81,13 +88,13 @@ def activate_window(hwnd: int) -> bool:
     return True
 
 
-def _map_normalized_to_screen(
-    hwnd: int,
+def _map_rect_to_screen(
+    rect: Tuple[int, int, int, int],
     nx: float,
     ny: float,
     crop: Optional[Tuple[float, float, float, float]] = None,
 ) -> Tuple[int, int]:
-    l, t, r, b = WindowManager.get_window_rect(hwnd)
+    l, t, r, b = rect
     w, h = r - l, b - t
     if crop is not None:
         cx, cy, cw, ch = crop
@@ -101,19 +108,9 @@ def _map_normalized_to_screen(
     return sx, sy
 
 
-def send_click(
-    hwnd: int,
-    nx: float,
-    ny: float,
-    button: str = "left",
-    crop: Optional[Tuple[float, float, float, float]] = None,
-) -> bool:
-    if not activate_window(hwnd):
-        return False
-    sx, sy = _map_normalized_to_screen(hwnd, nx, ny, crop)
+def _click_screen_pos(sx: int, sy: int, button: str = "left") -> None:
     win32api.SetCursorPos((sx, sy))
     time.sleep(0.015)
-
     if button == "right":
         win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, sx, sy, 0, 0)
         win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, sx, sy, 0, 0)
@@ -125,20 +122,57 @@ def send_click(
     else:
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, sx, sy, 0, 0)
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, sx, sy, 0, 0)
+
+
+def send_click(
+    hwnd: Optional[int],
+    nx: float,
+    ny: float,
+    button: str = "left",
+    crop: Optional[Tuple[float, float, float, float]] = None,
+    monitor_id: Optional[int] = None,
+) -> bool:
+    if monitor_id is not None:
+        rect = get_monitor_rect(monitor_id)
+    else:
+        if hwnd is None or not activate_window(hwnd):
+            return False
+        rect = WindowManager.get_window_rect(hwnd)
+    sx, sy = _map_rect_to_screen(rect, nx, ny, crop)
+    _click_screen_pos(sx, sy, button)
+    return True
+
+
+def move_cursor_relative(dx: int, dy: int) -> Tuple[int, int]:
+    """Moves mouse cursor by relative pixel delta (for UU-style touchpad mode)."""
+    cx, cy = win32api.GetCursorPos()
+    nx, ny = cx + dx, cy + dy
+    win32api.SetCursorPos((nx, ny))
+    return nx, ny
+
+
+def click_at_current_cursor(button: str = "left") -> bool:
+    cx, cy = win32api.GetCursorPos()
+    _click_screen_pos(cx, cy, button)
     return True
 
 
 def send_scroll(
-    hwnd: int,
+    hwnd: Optional[int],
     nx: float,
     ny: float,
     delta: int,
     crop: Optional[Tuple[float, float, float, float]] = None,
+    monitor_id: Optional[int] = None,
 ) -> bool:
     """delta > 0 scrolls up, delta < 0 scrolls down (in wheel notches, scaled by 120)."""
-    if not activate_window(hwnd):
-        return False
-    sx, sy = _map_normalized_to_screen(hwnd, nx, ny, crop)
+    if monitor_id is not None:
+        rect = get_monitor_rect(monitor_id)
+    else:
+        if hwnd is None or not activate_window(hwnd):
+            return False
+        rect = WindowManager.get_window_rect(hwnd)
+    sx, sy = _map_rect_to_screen(rect, nx, ny, crop)
     win32api.SetCursorPos((sx, sy))
     wheel_amount = int(delta * 120)
     win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, sx, sy, wheel_amount, 0)
@@ -155,39 +189,63 @@ def _press_vk(vk: int, modifiers: list) -> None:
         win32api.keybd_event(mod, 0, win32con.KEYEVENTF_KEYUP, 0)
 
 
-def send_key(hwnd: int, key_name: str) -> bool:
+def send_key(hwnd: Optional[int], key_name: str) -> bool:
     spec = VK_MAP.get(key_name.lower())
     if not spec:
         return False
-    if not activate_window(hwnd):
+    if hwnd is not None and not activate_window(hwnd):
         return False
     vk, mods = spec
     _press_vk(vk, mods)
     return True
 
 
-def send_text(hwnd: int, text: str, press_enter: bool = True) -> bool:
+def get_clipboard_text() -> str:
+    """Safely reads current Unicode text from Windows clipboard."""
+    for _ in range(3):
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                    data = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+                    return str(data) if data is not None else ""
+                return ""
+            finally:
+                win32clipboard.CloseClipboard()
+        except Exception:
+            time.sleep(0.03)
+    return ""
+
+
+def set_clipboard_text(text: str) -> bool:
+    """Safely writes Unicode text to Windows clipboard."""
+    for _ in range(3):
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
+                return True
+            finally:
+                win32clipboard.CloseClipboard()
+        except Exception:
+            time.sleep(0.03)
+    return False
+
+
+def send_text(hwnd: Optional[int], text: str, press_enter: bool = True) -> bool:
     """
     Pastes arbitrary Unicode text (including Chinese & emojis) via Windows clipboard + Ctrl+V,
     then optionally presses Enter. Preserves previous text clipboard best-effort.
     """
     if not text:
         return False
-    if not activate_window(hwnd):
+    if hwnd is not None and not activate_window(hwnd):
         return False
 
-    old_clip: Optional[str] = None
-    try:
-        win32clipboard.OpenClipboard()
-        if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
-            old_clip = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
-    finally:
-        try:
-            win32clipboard.CloseClipboard()
-        except Exception:
-            pass
+    old_clip = get_clipboard_text()
+    if not set_clipboard_text(text):
+        return False
 
     time.sleep(0.025)
     _press_vk(ord("V"), [win32con.VK_CONTROL])
@@ -196,19 +254,8 @@ def send_text(hwnd: int, text: str, press_enter: bool = True) -> bool:
         time.sleep(0.07)
         _press_vk(win32con.VK_RETURN, [])
 
-    # Restore previous clipboard after paste completes
-    if old_clip is not None:
+    if old_clip:
         time.sleep(0.12)
-        try:
-            win32clipboard.OpenClipboard()
-            win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, old_clip)
-        except Exception:
-            pass
-        finally:
-            try:
-                win32clipboard.CloseClipboard()
-            except Exception:
-                pass
+        set_clipboard_text(old_clip)
 
     return True

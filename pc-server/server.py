@@ -6,13 +6,13 @@ import socket
 import sys
 import time
 from contextlib import asynccontextmanager
+from dataclasses import asdict
+from typing import Optional, Tuple
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-from dataclasses import asdict
-from typing import Optional, Tuple
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
@@ -20,8 +20,25 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from discovery import DISCOVERY_PORT, DiscoveryResponder, get_lan_ips
-from win_capture import WindowManager, capture_window_image, encode_frame, frames_similar
-from win_input import send_click, send_key, send_scroll, send_text
+from win_apps import launch_app, list_installed_apps
+from win_capture import (
+    WindowManager,
+    capture_monitor_image,
+    capture_window_image,
+    encode_frame,
+    frames_similar,
+    list_monitors,
+)
+from win_input import (
+    click_at_current_cursor,
+    get_clipboard_text,
+    move_cursor_relative,
+    send_click,
+    send_key,
+    send_scroll,
+    send_text,
+    set_clipboard_text,
+)
 
 DEFAULT_PORT = 19875
 window_manager = WindowManager()
@@ -41,7 +58,7 @@ async def lifespan(_app: FastAPI):
     window_manager.restore_all()
 
 
-app = FastAPI(title="AgentPeek PC Server", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="AgentPeek PC Server", version="1.2.0", lifespan=lifespan)
 app.state.http_port = DEFAULT_PORT
 app.add_middleware(
     CORSMiddleware,
@@ -79,6 +96,16 @@ class KeyRequest(BaseModel):
     key: str
 
 
+class LaunchAppRequest(BaseModel):
+    path: str = ""
+    command: str = ""
+
+
+class ClipboardSetRequest(BaseModel):
+    text: str
+    paste: bool = False
+
+
 @app.get("/api/health")
 def health():
     return {
@@ -86,8 +113,14 @@ def health():
         "hostname": socket.gethostname(),
         "ips": get_lan_ips(),
         "port": app.state.http_port,
-        "version": "1.0.0",
+        "version": "1.2.0",
     }
+
+
+@app.get("/api/monitors")
+def api_monitors():
+    mons = list_monitors()
+    return {"monitors": [asdict(m) for m in mons]}
 
 
 @app.get("/api/windows")
@@ -96,12 +129,37 @@ def list_windows():
     return {"windows": [asdict(w) for w in wins]}
 
 
+@app.get("/api/apps")
+def api_apps(q: str = ""):
+    apps = list_installed_apps(query=q)
+    return {"apps": [asdict(a) for a in apps]}
+
+
+@app.post("/api/apps/launch")
+def api_launch_app(req: LaunchAppRequest):
+    ok, msg = launch_app(path=req.path, command=req.command)
+    return {"ok": ok, "message": msg}
+
+
+@app.get("/api/clipboard")
+def api_get_clipboard():
+    return {"ok": True, "text": get_clipboard_text()}
+
+
+@app.post("/api/clipboard")
+def api_set_clipboard(req: ClipboardSetRequest):
+    ok = set_clipboard_text(req.text)
+    if ok and req.paste:
+        send_key(None, "ctrl_v")
+    return {"ok": ok}
+
+
 @app.get("/api/windows/{hwnd}/thumb")
 def window_thumbnail(hwnd: int):
     img = capture_window_image(hwnd)
     if img is None:
         raise HTTPException(status_code=404, detail="Window cannot be captured (minimized or closed)")
-    jpg, _, _ = encode_frame(img, max_width=360, quality=65)
+    jpg, _, _ = encode_frame(img, max_width=360, quality=65, fmt="jpeg")
     return Response(content=jpg, media_type="image/jpeg")
 
 
@@ -141,18 +199,40 @@ def api_key(hwnd: int, req: KeyRequest):
     return {"ok": ok}
 
 
-@app.websocket("/ws/stream/{hwnd}")
-async def ws_stream(websocket: WebSocket, hwnd: int):
+def _parse_stream_target(target: str) -> Tuple[Optional[int], Optional[int]]:
+    """
+    Parses stream target string:
+    - "monitor:1" / "monitor:0" -> (None, monitor_id)
+    - "123456" -> (hwnd, None)
+    """
+    if target.startswith("monitor:"):
+        try:
+            return None, int(target.split(":", 1)[1])
+        except ValueError:
+            return None, 1
+    try:
+        val = int(target)
+        if val <= 0:
+            return None, abs(val)
+        return val, None
+    except ValueError:
+        return None, 1
+
+
+@app.websocket("/ws/stream/{target}")
+async def ws_stream(websocket: WebSocket, target: str):
     await websocket.accept()
+    hwnd, monitor_id = _parse_stream_target(target)
 
     state = {
         "crop": None,  # Optional[Tuple[float, float, float, float]]
         "quality": 92,
-        "max_width": 0,  # 0 = native 1:1 resolution (no downscale blur)
+        "max_width": 0,  # 0 = native 1:1 resolution
         "format": "png",
         "fps": 8,
         "force_frame": True,
         "closed": False,
+        "last_clip": None,
     }
 
     async def recv_loop():
@@ -182,14 +262,29 @@ async def ws_stream(websocket: WebSocket, hwnd: int):
                     nx = float(msg.get("nx", 0.5))
                     ny = float(msg.get("ny", 0.5))
                     btn = str(msg.get("button", "left"))
-                    await asyncio.to_thread(send_click, hwnd, nx, ny, btn, state["crop"])
+                    await asyncio.to_thread(
+                        send_click, hwnd, nx, ny, btn, state["crop"], monitor_id
+                    )
+                    state["force_frame"] = True
+
+                elif mtype == "mouse_move":
+                    dx = int(msg.get("dx", 0))
+                    dy = int(msg.get("dy", 0))
+                    await asyncio.to_thread(move_cursor_relative, dx, dy)
+                    state["force_frame"] = True
+
+                elif mtype == "mouse_click_here":
+                    btn = str(msg.get("button", "left"))
+                    await asyncio.to_thread(click_at_current_cursor, btn)
                     state["force_frame"] = True
 
                 elif mtype == "scroll":
                     nx = float(msg.get("nx", 0.5))
                     ny = float(msg.get("ny", 0.5))
                     delta = int(msg.get("delta", -3))
-                    await asyncio.to_thread(send_scroll, hwnd, nx, ny, delta, state["crop"])
+                    await asyncio.to_thread(
+                        send_scroll, hwnd, nx, ny, delta, state["crop"], monitor_id
+                    )
                     state["force_frame"] = True
 
                 elif mtype == "text":
@@ -203,10 +298,12 @@ async def ws_stream(websocket: WebSocket, hwnd: int):
                     await asyncio.to_thread(send_key, hwnd, key)
                     state["force_frame"] = True
 
-                elif mtype == "portrait":
+                elif mtype == "portrait" and hwnd is not None:
                     enable = bool(msg.get("enable", True))
                     aspect = float(msg.get("aspect", 0.54))
-                    ok = await asyncio.to_thread(window_manager.set_portrait_mode, hwnd, enable, aspect)
+                    ok = await asyncio.to_thread(
+                        window_manager.set_portrait_mode, hwnd, enable, aspect
+                    )
                     state["force_frame"] = True
                     await websocket.send_text(
                         json.dumps(
@@ -218,8 +315,30 @@ async def ws_stream(websocket: WebSocket, hwnd: int):
                         )
                     )
 
+                elif mtype == "clipboard_get":
+                    clip = await asyncio.to_thread(get_clipboard_text)
+                    state["last_clip"] = clip
+                    await websocket.send_text(
+                        json.dumps({"type": "clipboard_data", "text": clip})
+                    )
+
+                elif mtype == "clipboard_set":
+                    text = str(msg.get("text", ""))
+                    paste = bool(msg.get("paste", False))
+                    ok = await asyncio.to_thread(set_clipboard_text, text)
+                    if ok:
+                        state["last_clip"] = text
+                        if paste:
+                            await asyncio.to_thread(send_key, hwnd, "ctrl_v")
+                            state["force_frame"] = True
+                    await websocket.send_text(
+                        json.dumps({"type": "clipboard_ack", "ok": ok})
+                    )
+
                 elif mtype == "ping":
-                    await websocket.send_text(json.dumps({"type": "pong", "ts": msg.get("ts", 0)}))
+                    await websocket.send_text(
+                        json.dumps({"type": "pong", "ts": msg.get("ts", 0)})
+                    )
 
         except WebSocketDisconnect:
             state["closed"] = True
@@ -229,11 +348,16 @@ async def ws_stream(websocket: WebSocket, hwnd: int):
     async def send_loop():
         prev_thumb = None
         last_sent = 0.0
+        last_clip_check = 0.0
         last_meta = (0, 0, False)
         try:
             while not state["closed"]:
                 t0 = time.monotonic()
-                img = await asyncio.to_thread(capture_window_image, hwnd)
+                if monitor_id is not None:
+                    img = await asyncio.to_thread(capture_monitor_image, monitor_id)
+                else:
+                    img = await asyncio.to_thread(capture_window_image, hwnd)
+
                 if img is None:
                     await websocket.send_text(
                         json.dumps({"type": "error", "message": "窗口已最小化或关闭"})
@@ -242,11 +366,23 @@ async def ws_stream(websocket: WebSocket, hwnd: int):
                     continue
 
                 now = time.monotonic()
+                # Lightweight clipboard change watcher every ~1.4s
+                if now - last_clip_check >= 1.4:
+                    last_clip_check = now
+                    clip_now = await asyncio.to_thread(get_clipboard_text)
+                    if state["last_clip"] is None:
+                        state["last_clip"] = clip_now
+                    elif clip_now != state["last_clip"] and clip_now:
+                        state["last_clip"] = clip_now
+                        await websocket.send_text(
+                            json.dumps({"type": "clipboard_data", "text": clip_now})
+                        )
+
                 similar, curr_thumb = await asyncio.to_thread(frames_similar, prev_thumb, img)
                 should_send = state["force_frame"] or (not similar) or (now - last_sent >= 1.5)
 
                 if should_send:
-                    jpg, fw, fh = await asyncio.to_thread(
+                    data, fw, fh = await asyncio.to_thread(
                         encode_frame,
                         img,
                         state["crop"],
@@ -254,7 +390,9 @@ async def ws_stream(websocket: WebSocket, hwnd: int):
                         state["quality"],
                         state["format"],
                     )
-                    portrait_now = window_manager.is_portrait_adapted(hwnd)
+                    portrait_now = (
+                        window_manager.is_portrait_adapted(hwnd) if hwnd is not None else False
+                    )
                     if (fw, fh, portrait_now) != last_meta:
                         last_meta = (fw, fh, portrait_now)
                         await websocket.send_text(
@@ -267,7 +405,7 @@ async def ws_stream(websocket: WebSocket, hwnd: int):
                                 }
                             )
                         )
-                    await websocket.send_bytes(jpg)
+                    await websocket.send_bytes(data)
                     prev_thumb = curr_thumb
                     last_sent = now
                     state["force_frame"] = False
@@ -296,12 +434,12 @@ def main():
     app.state.http_port = args.port
     ips = get_lan_ips()
     print("=" * 56)
-    print("  AgentPeek PC Server 启动成功")
+    print("  AgentPeek PC Server v1.2 启动成功")
     print(f"  主机名: {socket.gethostname()}")
     for ip in ips:
         print(f"  局域网地址: http://{ip}:{args.port}")
     print(f"  局域网自动发现 UDP 端口: {DISCOVERY_PORT}")
-    print("  保持此窗口运行，在手机上打开 AgentPeek App 即可连接")
+    print("  支持: 单窗口监控 / 全屏桌面 / 应用启动 / 共享剪切板")
     print("=" * 56)
 
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

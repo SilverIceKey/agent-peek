@@ -26,10 +26,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.Monitor
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.WifiFind
@@ -49,12 +51,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentpeek.app.data.DiscoveredHost
+import com.agentpeek.app.data.PcMonitor
 import com.agentpeek.app.data.PcWindow
 
 @Composable
@@ -67,18 +73,21 @@ fun ConnectScreen(
     isScanning: Boolean,
     isConnecting: Boolean,
     connectedHostName: String?,
+    monitors: List<PcMonitor>,
     windows: List<PcWindow>,
     errorMessage: String?,
     onScanLan: () -> Unit,
     onConnectHost: (String, Int) -> Unit,
     onRefreshWindows: () -> Unit,
+    onSelectMonitor: (PcMonitor) -> Unit,
     onSelectWindow: (PcWindow) -> Unit,
+    onOpenAppLauncher: () -> Unit,
+    onOpenClipboard: () -> Unit,
 ) {
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     val connectionPanel: @Composable (Modifier) -> Unit = { mod ->
         Column(modifier = mod) {
-            // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -92,7 +101,7 @@ fun ConnectScreen(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "局域网单窗口监控 · 躺床看 Agent 任务",
+                        text = "局域网单窗口 & 全屏远程控制",
                         color = TextSecondary,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -126,7 +135,6 @@ fun ConnectScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Connection Card
             Card(
                 colors = CardDefaults.cardColors(containerColor = SurfaceDark),
                 border = BorderStroke(1.dp, BorderSubtle),
@@ -244,7 +252,7 @@ fun ConnectScreen(
                             Text("连接中…", color = BgDark, fontWeight = FontWeight.SemiBold)
                         } else {
                             Text(
-                                text = if (connectedHostName != null) "重新连接 / 刷新列表" else "连接电脑",
+                                text = if (connectedHostName != null) "重新连接 / 刷新" else "连接电脑",
                                 color = BgDark,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -253,11 +261,7 @@ fun ConnectScreen(
 
                     if (errorMessage != null) {
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = errorMessage,
-                            color = AccentAmber,
-                            fontSize = 12.sp,
-                        )
+                        Text(text = errorMessage, color = AccentAmber, fontSize = 12.sp)
                     }
                 }
             }
@@ -266,6 +270,48 @@ fun ConnectScreen(
 
     val windowsPanel: @Composable (Modifier) -> Unit = { mod ->
         Column(modifier = mod) {
+            if (connectedHostName != null) {
+                // Quick Action Hero Row: Full Desktop, Launch Apps, Shared Clipboard
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val primaryMon = monitors.firstOrNull()
+                    HomeQuickActionTile(
+                        icon = Icons.Rounded.Monitor,
+                        title = "全屏桌面",
+                        subtitle = primaryMon?.let { "${it.width}×${it.height}" } ?: "预览整屏",
+                        accent = AccentGreen,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            if (primaryMon != null) {
+                                onSelectMonitor(primaryMon)
+                            } else {
+                                onSelectMonitor(PcMonitor(1, "主显示器"))
+                            }
+                        },
+                    )
+                    HomeQuickActionTile(
+                        icon = Icons.Rounded.Apps,
+                        title = "打开软件",
+                        subtitle = "启动电脑应用",
+                        accent = AccentCyan,
+                        modifier = Modifier.weight(1f),
+                        onClick = onOpenAppLauncher,
+                    )
+                    HomeQuickActionTile(
+                        icon = Icons.Rounded.ContentCopy,
+                        title = "剪切板",
+                        subtitle = "双向同步",
+                        accent = AccentAmber,
+                        modifier = Modifier.weight(1f),
+                        onClick = onOpenClipboard,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -301,7 +347,7 @@ fun ConnectScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
             if (windows.isEmpty()) {
                 Box(
@@ -314,7 +360,7 @@ fun ConnectScreen(
                         text = if (connectedHostName == null) {
                             "请先在电脑运行 start-server.bat\n然后点击自动发现的电脑或输入局域网 IP"
                         } else {
-                            "未检测到可见窗口，请点右上角刷新"
+                            "未检测到可见窗口，可直接点上方「全屏桌面」或「打开软件」"
                         },
                         color = TextSecondary,
                         fontSize = 13.sp,
@@ -347,13 +393,13 @@ fun ConnectScreen(
         ) {
             connectionPanel(
                 Modifier
-                    .weight(0.46f)
+                    .weight(0.45f)
                     .fillMaxHeight()
                     .verticalScroll(rememberScrollState())
             )
             windowsPanel(
                 Modifier
-                    .weight(0.54f)
+                    .weight(0.55f)
                     .fillMaxHeight()
             )
         }
@@ -368,8 +414,35 @@ fun ConnectScreen(
         ) {
             Spacer(modifier = Modifier.height(10.dp))
             connectionPanel(Modifier.fillMaxWidth())
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
             windowsPanel(Modifier.fillMaxWidth().weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun HomeQuickActionTile(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+        modifier = modifier.clickable(onClick = onClick),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.Start,
+        ) {
+            Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(title, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(subtitle, color = TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -393,7 +466,7 @@ private fun WindowRowCard(
             .clickable(onClick = onClick),
     ) {
         Row(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(13.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -428,18 +501,10 @@ private fun WindowRowCard(
                         fontSize = 12.sp,
                     )
                     if (window.minimized) {
-                        Text(
-                            text = "已最小化",
-                            color = AccentAmber,
-                            fontSize = 11.sp,
-                        )
+                        Text(text = "已最小化", color = AccentAmber, fontSize = 11.sp)
                     }
                     if (window.isPortraitAdapted) {
-                        Text(
-                            text = "竖屏适配中",
-                            color = AccentGreen,
-                            fontSize = 11.sp,
-                        )
+                        Text(text = "竖屏适配中", color = AccentGreen, fontSize = 11.sp)
                     }
                 }
             }

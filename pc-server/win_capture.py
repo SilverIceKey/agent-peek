@@ -70,6 +70,82 @@ IGNORED_PROCESSES = {
 
 
 @dataclass
+class MonitorInfo:
+    id: int
+    name: str
+    left: int
+    top: int
+    width: int
+    height: int
+
+
+def list_monitors() -> List[MonitorInfo]:
+    """Returns physical monitors (1..N) plus combined virtual desktop (0) when multi-monitor."""
+    monitors: List[MonitorInfo] = []
+    try:
+        with mss.mss() as sct:
+            raw = sct.monitors
+            # raw[0] is virtual bounding box of all monitors; raw[1..] are individual monitors
+            for idx in range(1, len(raw)):
+                m = raw[idx]
+                label = f"主显示器 (屏幕 {idx})" if idx == 1 else f"扩展显示器 (屏幕 {idx})"
+                monitors.append(
+                    MonitorInfo(
+                        id=idx,
+                        name=label,
+                        left=int(m["left"]),
+                        top=int(m["top"]),
+                        width=int(m["width"]),
+                        height=int(m["height"]),
+                    )
+                )
+            if len(raw) > 2:
+                m0 = raw[0]
+                monitors.append(
+                    MonitorInfo(
+                        id=0,
+                        name="全部屏幕拼接",
+                        left=int(m0["left"]),
+                        top=int(m0["top"]),
+                        width=int(m0["width"]),
+                        height=int(m0["height"]),
+                    )
+                )
+    except Exception:
+        w = user32.GetSystemMetrics(0)
+        h = user32.GetSystemMetrics(1)
+        monitors.append(MonitorInfo(id=1, name="主显示器", left=0, top=0, width=w, height=h))
+    return monitors
+
+
+def get_monitor_rect(monitor_id: int) -> Tuple[int, int, int, int]:
+    """Returns (left, top, right, bottom) for monitor_id (0=all, 1..N=individual)."""
+    try:
+        with mss.mss() as sct:
+            raw = sct.monitors
+            idx = monitor_id if 0 <= monitor_id < len(raw) else (1 if len(raw) > 1 else 0)
+            m = raw[idx]
+            l, t = int(m["left"]), int(m["top"])
+            return l, t, l + int(m["width"]), t + int(m["height"])
+    except Exception:
+        w = user32.GetSystemMetrics(0)
+        h = user32.GetSystemMetrics(1)
+        return 0, 0, w, h
+
+
+def capture_monitor_image(monitor_id: int = 1) -> Optional[Image.Image]:
+    """Captures the entire monitor desktop via mss (fast, includes taskbar & all windows)."""
+    try:
+        with mss.mss() as sct:
+            raw = sct.monitors
+            idx = monitor_id if 0 <= monitor_id < len(raw) else (1 if len(raw) > 1 else 0)
+            shot = sct.grab(raw[idx])
+            return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    except Exception:
+        return None
+
+
+@dataclass
 class WindowInfo:
     hwnd: int
     title: str
