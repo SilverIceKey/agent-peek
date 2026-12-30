@@ -2,17 +2,28 @@ import argparse
 import asyncio
 import atexit
 import json
+import os
 import socket
 import sys
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from pathlib import Path
 from typing import Optional, Tuple
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+_IS_WINDOWLESS = sys.stdout is None or sys.stderr is None
+if _IS_WINDOWLESS:
+    _log_path = Path(__file__).resolve().parent / "server.log"
+    _log_file = open(_log_path, "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = _log_file
+    if sys.stderr is None:
+        sys.stderr = _log_file
+else:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
@@ -486,16 +497,26 @@ async def ws_stream(websocket: WebSocket, target: str):
         task.cancel()
 
 
+def _is_port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="AgentPeek PC Server")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = parser.parse_args()
 
+    if _is_port_in_use(args.port):
+        print(f"[AgentPeek] 端口 {args.port} 已在运行中，跳过重复启动。")
+        return
+
     app.state.http_port = args.port
     ips = get_lan_ips()
     print("=" * 56)
-    print("  AgentPeek PC Server v1.2 启动成功")
+    print(f"  AgentPeek PC Server v1.2 启动成功 ({time.strftime('%Y-%m-%d %H:%M:%S')})")
     print(f"  主机名: {socket.gethostname()}")
     for ip in ips:
         print(f"  局域网地址: http://{ip}:{args.port}")
@@ -503,7 +524,13 @@ def main():
     print("  支持: 单窗口监控 / 全屏桌面 / 应用启动 / 共享剪切板")
     print("=" * 56)
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level="warning",
+        log_config=None if _IS_WINDOWLESS else uvicorn.config.LOGGING_CONFIG,
+    )
 
 
 if __name__ == "__main__":

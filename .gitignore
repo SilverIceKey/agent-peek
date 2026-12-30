@@ -1,10 +1,12 @@
 # Python
 pc-server/.venv/
+pc-server/server.log
 **/__pycache__/
 *.py[cod]
 
 # Android / Gradle
 android-app/.gradle/
+android-app/.kotlin/
 android-app/local.properties
 android-app/build/
 android-app/app/build/
